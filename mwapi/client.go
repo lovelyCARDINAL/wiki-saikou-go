@@ -373,7 +373,7 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	}
 
 	// Best-effort parse the minimal envelope fields.
-	decodeErr := json.Unmarshal(body, &resp.Envelope)
+	decodeErr := decodeEnvelope(body, &resp.Envelope)
 	if err := runHooks(resp, "after response", c.hooks.AfterResponse, hooks.AfterResponse); err != nil {
 		return resp, err
 	}
