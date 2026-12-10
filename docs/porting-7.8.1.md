@@ -97,3 +97,11 @@ hook registry are not copied.
   limited to 32 MiB. Use `WithTimeout(0)` (or an explicit REST HTTP client) and
   set `WithMaxResponseBytes(0)` or the REST response size option to zero if you
   need the corresponding unbounded behavior.
+
+
+Action and REST redirects stay in the configured origin; REST requests also stay
+under their configured base path. Default Action headers belong to the original
+origin; after a site change, set any new site's headers explicitly per request.
+Cookie notifications are serialized without holding the authentication gate.
+Explicit zero HTTP timeout also leaves shared token and relogin work unbounded;
+canceling one waiter does not cancel the shared operation.
