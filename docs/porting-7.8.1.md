@@ -74,6 +74,12 @@ hook registry are not copied.
   cookies and identity assertion then change together. Rejected or transient
   failures (such as `maxlag`) leave the active session unchanged. Expired,
   anonymous or wrong-user cookies can fall back to credentials on a fresh jar.
+  If a Wiki gateway requires a Cookie before credential login, configure
+  `WithLoginBootstrapCookies(&http.Cookie{Name: "gateway", Value: value})`.
+  Credential login, `ClientLogin`, and relogin use these explicit Cookies
+  at the original Action endpoint; they never copy the active Cookie Jar.
+  Supply site-access Cookies only, not old account Cookies. Imported-cookie
+  verification still uses the Cookies provided in `LoginOptions`.
   `Logout` always drops local credentials and cookies; unlike the Node SDK,
   Go also returns any server error.
 - Automatic relogin is shared across concurrent callers and can be waited
