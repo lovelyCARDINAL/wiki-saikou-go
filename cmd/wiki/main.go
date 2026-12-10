@@ -21,7 +21,7 @@ import (
 	"github.com/moegirlwiki/wiki-saikou-go/mwapi"
 )
 
-const usage = `Usage: wiki-saikou <command> [options]
+const usage = `Usage: wiki <command> [options]
 
   login  --endpoint URL --username USER [--profile NAME] [--password-stdin]
   api    [--profile NAME | --endpoint URL] [--method GET|POST] key=value ...
@@ -61,7 +61,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fs.StringVar(&method, "method", "GET", "HTTP method (GET or POST)")
 	case "logout":
 	default:
-		return fmt.Errorf("unknown command %q; see wiki-saikou --help", command)
+		return fmt.Errorf("unknown command %q; see wiki --help", command)
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -242,11 +242,11 @@ func profilePath(name string) (string, error) {
 func loadClient(ctx context.Context, path string) (*mwapi.Client, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read local profile (run wiki-saikou login first): %w", err)
+		return nil, fmt.Errorf("read local profile (run wiki login first): %w", err)
 	}
 	var s session
 	if err := json.Unmarshal(b, &s); err != nil || s.Username == "" || len(s.Cookies) == 0 {
-		return nil, errors.New("invalid local profile; run wiki-saikou login again")
+		return nil, errors.New("invalid local profile; run wiki login again")
 	}
 	c, err := newClient(s.Endpoint, true)
 	if err != nil {
