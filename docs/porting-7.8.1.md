@@ -67,3 +67,26 @@ client-level hook if it should also see internal token and authentication
 requests. Go contexts, HTTP middleware and transports cover Go-native
 initialization and wire-level behavior; Fexios' JavaScript object and runtime
 hook registry are not copied.
+
+## Node parity and Go defaults
+
+- Cookie verification clears and falls back only for expired, anonymous, or
+  wrong-user sessions (including `readapidenied` and `notloggedin`). Other
+  errors, such as `maxlag`, are returned without discarding the imported
+  cookies. `Logout` always drops local credentials and cookies; unlike the
+  Node SDK, Go also returns any server error.
+- Automatic relogin is shared across concurrent callers and can be waited
+  on with independently cancellable contexts. `LoginOptions` supports extra
+  login parameters, login retry policy, token cache behavior and the per-login
+  relogin limit. `LoginResult.Reason` handles string and object reasons.
+- `SetBaseURL` accepts an absolute HTTP(S) Action endpoint, including rewritten
+  paths, and resets the site session. Prefer a separate client for simultaneous
+  work on different wikis. An old request cannot populate the new session.
+- `WithNodeFormEncoding()` selects multipart for Action POST and preserves the
+  repeated fields of a `url.Values` body. The default Go form encoding is
+  unchanged. `RESTConfig.ResponseType = RESTAuto` enables content-type-based
+  decoding into `Response.Data`; raw bytes remain available in every mode.
+- The default Go HTTP client still uses a 30-second timeout and responses are
+  limited to 32 MiB. Use `WithTimeout(0)` (or an explicit REST HTTP client) and
+  set `WithMaxResponseBytes(0)` or the REST response size option to zero if you
+  need the corresponding unbounded behavior.
