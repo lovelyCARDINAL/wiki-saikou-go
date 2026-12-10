@@ -6,6 +6,9 @@ import (
 	"strings"
 )
 
+// ErrSessionChanged means a request outlived its login session or endpoint.
+var ErrSessionChanged = errors.New("MediaWiki session changed during request")
+
 type MediaWikiApiError struct {
 	Code       string
 	Message    string
@@ -48,4 +51,13 @@ func isAssertUserFailedCode(code string) bool {
 	default:
 		return false
 	}
+}
+
+func (e *MediaWikiApiError) hasCode(match func(string) bool) bool {
+	for _, item := range e.Errors {
+		if match(item.Code) {
+			return true
+		}
+	}
+	return match(e.Code)
 }

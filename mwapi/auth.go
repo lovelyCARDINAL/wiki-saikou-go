@@ -6,128 +6,211 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type LoginResult struct {
-	Result   string `json:"result"`
-	LgUserID int    `json:"lguserid"`
-	LgName   string `json:"lgusername"`
-	Reason   string `json:"reason,omitempty"`
+	Result     string `json:"result"`
+	LgUserID   int    `json:"lguserid"`
+	LgName     string `json:"lgusername"`
+	Reason     string `json:"reason,omitempty"`
+	ReasonCode string `json:"-"`
+}
+
+func (r *LoginResult) UnmarshalJSON(data []byte) error {
+	type plain LoginResult
+	out := struct {
+		*plain
+		Reason json.RawMessage `json:"reason"`
+	}{plain: (*plain)(r)}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	r.Reason, r.ReasonCode = "", ""
+	if len(out.Reason) == 0 || string(out.Reason) == "null" {
+		return nil
+	}
+	if err := json.Unmarshal(out.Reason, &r.Reason); err == nil {
+		return nil
+	}
+	var reason struct{ Code, Text string }
+	if err := json.Unmarshal(out.Reason, &reason); err != nil {
+		return err
+	}
+	r.Reason, r.ReasonCode = reason.Text, reason.Code
+	if r.Reason == "" {
+		r.Reason = r.ReasonCode
+	}
+	return nil
+}
+
+type loginConfig struct {
+	params          map[string]any
+	retry           RetryPolicy
+	noCache         bool
+	reloginAttempts int
+}
+
+func (c *Client) resolveLoginConfig(opt LoginOptions) loginConfig {
+	retry := c.retryPolicy
+	if retry.Attempts < 1 {
+		retry.Attempts = c.tokenRetry
+	}
+	if opt.Retry != nil {
+		retry = *opt.Retry
+		if retry.Attempts < 1 {
+			retry.Attempts = c.tokenRetry
+		}
+	}
+	cfg := loginConfig{retry: retry, noCache: true, reloginAttempts: c.reloginRetry}
+	if opt.NoCache != nil {
+		cfg.noCache = *opt.NoCache
+	}
+	if opt.AutoReloginRetries != nil {
+		cfg.reloginAttempts = max(0, *opt.AutoReloginRetries)
+	}
+	cfg.params = make(map[string]any, len(opt.Params))
+	for k, v := range opt.Params {
+		switch list := v.(type) {
+		case []string:
+			v = append([]string(nil), list...)
+		case []any:
+			v = append([]any(nil), list...)
+		}
+		cfg.params[k] = v
+	}
+	return cfg
 }
 
 func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, error) {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
-	r, err := c.login(ctx, user, pass)
-	if err == nil {
-		c.mu.Lock()
-		c.assertLoggedIn = c.keepLogin
-		c.expectedUser = ""
-		if !c.keepLogin {
-			c.loginUser, c.loginPass = "", ""
-		}
-		c.mu.Unlock()
-	}
-	return r, err
+	return c.LoginWithOptions(ctx, LoginOptions{Username: user, Password: pass})
 }
-func (c *Client) login(ctx context.Context, user, pass string) (*LoginResult, error) {
-	retry := c.tokenRetry
+
+// login runs with authMu held. It only publishes identity on success.
+func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) (*LoginResult, error) {
 	var lastErr error
-
-	for attempt := 0; attempt < retry; attempt++ {
-		// Login token is sensitive to session state; avoid reusing cached one.
-		c.InvalidateToken(TokenLogin)
-		tok, err := c.GetToken(ctx, TokenLogin)
-		if err != nil {
-			return nil, err
-		}
-
-		resp, err := c.do(ctx, http.MethodPost, map[string]any{
-			"action":     "login",
-			"lgname":     user,
-			"lgpassword": pass,
-			"lgtoken":    tok,
-		}, doOptions{skipRelogin: true, skipAssert: true})
-		if err != nil {
-			lastErr = err
-			if e, ok := IsMediaWikiApiError(err); ok && isTokenErrorCode(e.Code) {
-				continue
+	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
+		tok, err := c.getToken(ctx, TokenLogin, cfg.noCache)
+		var result *LoginResult
+		if err == nil {
+			p := make(map[string]any, len(cfg.params)+4)
+			for k, v := range cfg.params {
+				p[k] = v
 			}
-			return nil, err
-		}
-
-		if e := responseApiError(resp); e != nil {
-			if isTokenErrorCode(e.Code) {
-				lastErr = e
-				continue
+			p["action"], p["lgname"], p["lgpassword"], p["lgtoken"] = "login", user, pass, tok
+			var resp *Response
+			resp, err = c.do(ctx, http.MethodPost, p, doOptions{skipRelogin: true, skipAssert: true})
+			if err == nil {
+				if e := responseApiError(resp); e != nil {
+					err = e
+				} else {
+					var out struct {
+						Login LoginResult `json:"login"`
+					}
+					if err := resp.Into(&out); err != nil {
+						return nil, err
+					}
+					result = &out.Login
+					switch strings.ToLower(result.Result) {
+					case "success":
+						c.mu.Lock()
+						c.loggedInUser = result.LgName
+						c.tokens = make(map[TokenType]string)
+						c.tokenEpoch++
+						c.mu.Unlock()
+						return result, nil
+					case "needtoken", "wrongtoken":
+						err = &MediaWikiApiError{Code: strings.ToLower(result.Result), Message: result.Reason}
+					default:
+						return result, fmt.Errorf("login failed: %s", firstNonEmpty(result.Reason, result.Result, "missing status"))
+					}
+				}
 			}
-			return nil, e
 		}
-		var out struct {
-			Login LoginResult `json:"login"`
+		lastErr = err
+		apiErr, isAPI := IsMediaWikiApiError(err)
+		bad := isAPI && apiErr.hasCode(isTokenErrorCode)
+		if bad {
+			c.InvalidateToken(TokenLogin)
 		}
-		if err := json.Unmarshal(resp.Raw, &out); err != nil {
-			return nil, err
+		if !bad && (cfg.retry.ShouldRetry == nil || !cfg.retry.ShouldRetry(err, attempt)) {
+			return result, err
 		}
-
-		switch strings.ToLower(out.Login.Result) {
-		case "success":
-			c.mu.Lock()
-			c.loginUser = user
-			c.loginPass = pass
-			c.loggedInUser = out.Login.LgName
-			c.mu.Unlock()
-
-			// Session changed; invalidate all tokens.
-			c.InvalidateAllTokens()
-			return &out.Login, nil
-		case "needtoken", "wrongtoken":
-			lastErr = fmt.Errorf("login token error: %s", out.Login.Result)
-			continue
-		default:
-			if out.Login.Reason != "" {
-				return &out.Login, fmt.Errorf("login failed: %s (%s)", out.Login.Result, out.Login.Reason)
+		if attempt+1 < cfg.retry.Attempts {
+			if err := waitRetry(ctx, cfg.retry, err, attempt); err != nil {
+				return nil, err
 			}
-			return &out.Login, fmt.Errorf("login failed: %s", out.Login.Result)
 		}
-	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("login retry exhausted")
 	}
 	return nil, fmt.Errorf("login retry exhausted: %w", lastErr)
 }
 
 func (c *Client) Relogin(ctx context.Context) error {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
 	c.mu.Lock()
-	user, pass, expected := c.loginUser, c.loginPass, c.expectedUser
+	session, version := c.sessionEpoch, c.reloginVersion
 	c.mu.Unlock()
-	if user == "" || pass == "" {
-		return fmt.Errorf("relogin requested but no stored credentials")
+	return c.recoverSession(ctx, session, version)
+}
+
+func (c *Client) recoverSession(ctx context.Context, session, version uint64) error {
+	key := fmt.Sprintf("relogin:%d:%d", session, version)
+	pending := c.tokenSF().DoChan(key, func() (any, error) {
+		c.authMu.Lock()
+		defer c.authMu.Unlock()
+		c.mu.Lock()
+		if c.sessionEpoch != session {
+			c.mu.Unlock()
+			return nil, ErrSessionChanged
+		}
+		if c.reloginVersion != version {
+			c.mu.Unlock()
+			return nil, nil
+		}
+		user, pass, expected, cfg := c.loginUser, c.loginPass, c.expectedUser, c.loginConfig
+		c.mu.Unlock()
+		if user == "" || pass == "" {
+			return nil, fmt.Errorf("relogin requested but no stored credentials")
+		}
+		timeout := c.hc.Timeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		r, err := c.login(shared, user, pass, cfg)
+		if err != nil {
+			return nil, err
+		}
+		if expected != "" && r.LgName != expected {
+			c.clearSession()
+			return nil, fmt.Errorf("MediaWiki relogin does not match the expected user")
+		}
+		c.mu.Lock()
+		c.reloginVersion++
+		c.mu.Unlock()
+		return nil, nil
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case result := <-pending:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return result.Err
 	}
-	r, err := c.login(ctx, user, pass)
-	if err == nil && expected != "" && r.LgName != expected {
-		c.clearSession()
-		return fmt.Errorf("MediaWiki relogin does not match the expected user")
-	}
-	return err
 }
 
 func (c *Client) Logout(ctx context.Context) error {
-	resp, err := c.PostWithToken(ctx, TokenCSRF, map[string]any{
-		"action": "logout",
-	}, nil)
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	defer c.clearSession()
+	resp, err := c.postWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil, true)
 	if err != nil {
 		return err
 	}
-
-	if err := responseApiError(resp); err != nil {
-		return err
+	if e := responseApiError(resp); e != nil {
+		return e
 	}
-	c.authMu.Lock()
-	c.clearSession()
-	c.authMu.Unlock()
 	return nil
 }

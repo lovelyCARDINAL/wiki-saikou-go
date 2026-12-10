@@ -92,6 +92,33 @@ func normalizeParams(p any) (normalizedParams, error) {
 	return np, nil
 }
 
+// A native url.Values represents repeated form fields in Node-compatible POSTs.
+func normalizeActionParams(p any, preserveForm bool) (normalizedParams, error) {
+	if np, ok := p.(normalizedParams); ok {
+		return np, nil
+	}
+	np, err := normalizeParams(p)
+	if err != nil || !preserveForm {
+		return np, err
+	}
+	if v, ok := p.(url.Values); ok {
+		for k, vs := range v {
+			if len(vs) > 0 {
+				np.Values[k] = append([]string(nil), vs...)
+			}
+		}
+	}
+	return np, nil
+}
+
+func cloneValues(v url.Values) url.Values {
+	out := make(url.Values, len(v))
+	for k, vs := range v {
+		out[k] = append([]string(nil), vs...)
+	}
+	return out
+}
+
 func setDefaultIfMissing(v url.Values, key, value string) {
 	if v.Get(key) == "" {
 		v.Set(key, value)

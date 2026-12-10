@@ -3,6 +3,7 @@ package mwapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -52,10 +53,21 @@ func (c *Client) GetFreshToken(ctx context.Context, tokenType TokenType) (string
 }
 
 func (c *Client) getToken(ctx context.Context, t TokenType, force bool) (string, error) {
+	c.mu.Lock()
+	session := c.sessionEpoch
+	c.mu.Unlock()
+	return c.getTokenInSession(ctx, t, force, false, session)
+}
+
+func (c *Client) getTokenInSession(ctx context.Context, t TokenType, force, skipAssert bool, session uint64) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	c.mu.Lock()
+	if session != c.sessionEpoch {
+		c.mu.Unlock()
+		return "", ErrSessionChanged
+	}
 	if tok := c.tokens[t]; !force && tok != "" {
 		c.mu.Unlock()
 		return tok, nil
@@ -66,6 +78,9 @@ func (c *Client) getToken(ctx context.Context, t TokenType, force bool) (string,
 	key := fmt.Sprintf("token:%s:%d:%d", t, epoch, revision)
 	if force {
 		key = fmt.Sprintf("refresh:%s:%d", t, epoch)
+	}
+	if skipAssert {
+		key += ":noassert"
 	}
 	ch := c.tokenSF().DoChan(key, func() (any, error) {
 		c.mu.Lock()
@@ -90,7 +105,7 @@ func (c *Client) getToken(ctx context.Context, t TokenType, force bool) (string,
 		}
 		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		resp, err := c.do(shared, http.MethodPost, map[string]any{"action": "query", "meta": "tokens", "type": string(t)}, doOptions{})
+		resp, err := c.do(shared, http.MethodPost, map[string]any{"action": "query", "meta": "tokens", "type": string(t)}, doOptions{session: &session, skipAssert: skipAssert, skipRelogin: skipAssert})
 		if err != nil {
 			return "", err
 		}
@@ -128,6 +143,13 @@ func (c *Client) storeTokenResponse(resp *Response, revision uint64, t TokenType
 }
 
 func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, opt *PostWithTokenOptions) (*Response, error) {
+	return c.postWithToken(ctx, tokenType, p, opt, false)
+}
+
+func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, opt *PostWithTokenOptions, skipAssert bool) (*Response, error) {
+	c.mu.Lock()
+	session := c.sessionEpoch
+	c.mu.Unlock()
 	tokenName := "token"
 	retry := c.tokenRetry
 	noCache := false
@@ -157,7 +179,7 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, 
 		}
 	}
 
-	np, err := normalizeParams(p)
+	np, err := normalizeActionParams(p, c.nodeForm)
 	if err != nil {
 		return nil, err
 	}
@@ -173,42 +195,40 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, 
 		if err := ctx.Err(); err != nil {
 			return resp, err
 		}
-		tok, err := c.getToken(ctx, tokenType, noCache)
+		tok, err := c.getTokenInSession(ctx, tokenType, noCache, skipAssert, session)
 		if err == nil {
-			p2 := map[string]any{}
-			for k, v := range np.Values {
-				p2[k] = v
+			p2 := np.replay()
+			p2.Values = cloneValues(np.Values)
+			p2.Values.Set(tokenName, tok)
+			p2.explicit = make(map[string]bool, len(np.explicit)+1)
+			for k, v := range np.explicit {
+				p2.explicit[k] = v
 			}
-			for k := range np.explicit {
-				if _, ok := p2[k]; !ok {
-					p2[k] = nil
-				}
-			}
-			for _, f := range np.replay().Files {
-				p2[f.Field] = f.File
-			}
-			for _, key := range []string{"action", "format", "formatversion", "errorformat"} {
-				if !np.explicit[key] {
-					delete(p2, key)
-				}
-			}
-			p2[tokenName] = tok
-			// The outer token loop owns retry accounting.
-			resp, err = c.do(ctx, http.MethodPost, p2, doOptions{headers: headers, hooks: hooks})
-			if err == nil {
-				if code := responseErrorCode(resp); isTokenErrorCode(code) {
-					err = responseApiError(resp)
+			p2.explicit[tokenName] = true
+			// The token loop owns retry accounting, and never sends a token
+			// to a session or endpoint other than the one that supplied it.
+			resp, err = c.do(ctx, http.MethodPost, p2, doOptions{headers: headers, hooks: hooks, session: &session, skipAssert: skipAssert, skipRelogin: skipAssert})
+			if err == nil && resp != nil {
+				if e := responseApiError(resp); e != nil && e.hasCode(isTokenErrorCode) {
+					err = e
 				}
 			}
 		}
 		if err == nil {
 			return resp, nil
 		}
+		if errors.Is(err, ErrSessionChanged) {
+			return resp, err
+		}
 		lastErr = err
 		tokenErr, isAPI := IsMediaWikiApiError(err)
-		isBadToken := isAPI && isTokenErrorCode(tokenErr.Code)
+		isBadToken := isAPI && tokenErr.hasCode(isTokenErrorCode)
 		if isBadToken {
-			c.InvalidateToken(tokenType)
+			c.mu.Lock()
+			if c.sessionEpoch == session && c.tokens[tokenType] == tok {
+				c.invalidateTokenLocked(tokenType)
+			}
+			c.mu.Unlock()
 		}
 		if !isBadToken && (policy.ShouldRetry == nil || !policy.ShouldRetry(err, attempt)) {
 			return resp, err

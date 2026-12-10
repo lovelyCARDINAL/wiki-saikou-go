@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -88,7 +89,9 @@ type Response struct {
 	Header     http.Header
 	Envelope
 
-	Raw json.RawMessage
+	// Data contains decoded REST data when a REST response type is requested.
+	Data any
+	Raw  json.RawMessage
 }
 
 func (r *Response) Into(out any) error {
@@ -98,3 +101,25 @@ func (r *Response) Into(out any) error {
 // Bytes returns a copy of the response body, including non-JSON REST bodies.
 func (r *Response) Bytes() []byte { return append([]byte(nil), r.Raw...) }
 func (r *Response) Text() string  { return string(r.Raw) }
+
+func readResponseBody(r io.Reader, limit int64) ([]byte, error) {
+	if limit <= 0 {
+		return io.ReadAll(r)
+	}
+	lr := &io.LimitedReader{R: r, N: limit}
+	b, err := io.ReadAll(lr)
+	if err != nil {
+		return nil, err
+	}
+	if lr.N == 0 {
+		var extra [1]byte
+		n, err := io.ReadFull(r, extra[:])
+		if n > 0 {
+			return nil, fmt.Errorf("response exceeds %d bytes", limit)
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+	}
+	return b, nil
+}

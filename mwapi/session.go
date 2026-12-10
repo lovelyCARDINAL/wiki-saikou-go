@@ -26,8 +26,8 @@ func WithCookiesChange(fn func(http.CookieJar)) Option {
 	return func(c *Client) { c.onCookiesChange = fn }
 }
 func (c *Client) CookieJar() http.CookieJar {
-	c.jarMu.RLock()
-	defer c.jarMu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.activeJar
 }
 
@@ -39,14 +39,16 @@ func WithOrigin(origin string) Option { return func(c *Client) { c.origin = orig
 // A caller-provided standard jar exposes only endpoint cookies, so exports
 // from that jar cannot include hidden scopes or persistence metadata.
 func (c *Client) ExportCookies() ([]byte, error) {
-	jar := c.CookieJar()
+	c.mu.Lock()
+	jar, endpoint := c.activeJar, c.endpoint
+	c.mu.Unlock()
 	if managed, ok := jar.(*managedJar); ok {
 		return json.Marshal(managed.snapshot())
 	}
 	records := []CookieRecord{}
 	hostOnly := true
-	for _, cookie := range jar.Cookies(c.endpoint) {
-		records = append(records, CookieRecord{Name: cookie.Name, Value: cookie.Value, Domain: c.endpoint.Hostname(), Path: defaultCookiePath(c.endpoint.Path), Secure: c.endpoint.Scheme == "https", HostOnly: &hostOnly})
+	for _, cookie := range jar.Cookies(endpoint) {
+		records = append(records, CookieRecord{Name: cookie.Name, Value: cookie.Value, Domain: endpoint.Hostname(), Path: defaultCookiePath(endpoint.Path), Secure: endpoint.Scheme == "https", HostOnly: &hostOnly})
 	}
 	return json.Marshal(records)
 }
@@ -60,6 +62,15 @@ type LoginOptions struct {
 	SkipVerification   bool
 	// AutoRelogin defaults to the client's keep-login setting.
 	AutoRelogin *bool
+	// Params are additional action=login parameters, also used on relogin.
+	Params map[string]any
+	// Retry overrides the attempt budget for verification and login; other policy
+	// settings inherit the client defaults. Bad-token recovery is always enabled.
+	Retry *RetryPolicy
+	// NoCache defaults to true. Set false to reuse an eligible login token.
+	NoCache *bool
+	// AutoReloginRetries overrides automatic session recoveries; zero disables them.
+	AutoReloginRetries *int
 }
 
 func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*LoginResult, error) {
@@ -75,6 +86,7 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 	if !hasCookies && opt.Username == "" {
 		return nil, fmt.Errorf("MediaWiki credentials or cookies are required")
 	}
+	config := c.resolveLoginConfig(opt)
 	auto := c.keepLogin
 	if opt.AutoRelogin != nil {
 		auto = *opt.AutoRelogin
@@ -95,6 +107,7 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 		} else if opt.Username != "" && opt.Password != "" {
 			c.loginUser = opt.Username
 			c.loginPass = opt.Password
+			c.loginConfig = config
 		}
 		c.mu.Unlock()
 		return r, nil
@@ -107,45 +120,142 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 		var res struct {
 			Query struct {
 				UserInfo struct {
-					ID   int    `json:"id"`
-					Name string `json:"name"`
+					ID   int             `json:"id"`
+					Name string          `json:"name"`
+					Anon json.RawMessage `json:"anon"`
 				} `json:"userinfo"`
 			} `json:"query"`
 		}
-		resp, err := c.do(ctx, http.MethodGet, map[string]any{"action": "query", "meta": "userinfo"}, doOptions{skipAssert: true, skipRelogin: true})
-		if err == nil {
-			err = resp.Into(&res)
+		verify := config.retry
+		if opt.Retry == nil {
+			verify.Attempts = max(1, c.retryPolicy.Attempts)
 		}
-		if err == nil && res.Query.UserInfo.ID > 0 && (opt.AssertUser == "" || opt.AssertUser == res.Query.UserInfo.Name) {
-			return finish(&LoginResult{Result: "Success", LgName: res.Query.UserInfo.Name, LgUserID: res.Query.UserInfo.ID})
+		resp, err := c.do(ctx, http.MethodGet, map[string]any{"action": "query", "meta": "userinfo"}, doOptions{skipAssert: true, skipRelogin: true, retry: verify, forceAPIErr: true})
+		apiErr, _ := IsMediaWikiApiError(err)
+		if apiErr == nil && resp != nil {
+			apiErr = responseApiError(resp)
+		}
+		if apiErr != nil {
+			if !cookieUnauthenticated(apiErr) {
+				return nil, apiErr
+			}
+		} else {
+			if err != nil {
+				return nil, err
+			}
+			if err := resp.Into(&res); err != nil {
+				return nil, err
+			}
+			info := res.Query.UserInfo
+			if info.ID > 0 && info.Name != "" && (info.Anon == nil || string(info.Anon) == "false") &&
+				(opt.AssertUser == "" || opt.AssertUser == info.Name) {
+				return finish(&LoginResult{Result: "Success", LgName: info.Name, LgUserID: info.ID})
+			}
 		}
 		c.clearSession()
 		if opt.Username == "" || opt.Password == "" {
 			return nil, fmt.Errorf("could not verify MediaWiki cookie session")
 		}
 	}
-	r, err := c.login(ctx, opt.Username, opt.Password)
+	if !hasCookies {
+		c.beginLogin(config.noCache)
+	}
+	r, err := c.login(ctx, opt.Username, opt.Password, config)
 	if err != nil {
 		return r, err
 	}
 	return finish(r)
 }
 
+func cookieUnauthenticated(e *MediaWikiApiError) bool {
+	for _, item := range e.Errors {
+		if item.Code != "readapidenied" && item.Code != "notloggedin" {
+			return false
+		}
+	}
+	return len(e.Errors) > 0
+}
+
+type requestState struct {
+	endpoint *url.URL
+	jar      http.CookieJar
+	session  uint64
+}
+
+type sessionJar struct {
+	client *Client
+	jar    http.CookieJar
+	epoch  uint64
+}
+
+func (j sessionJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
+func (j sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	j.client.mu.Lock()
+	defer j.client.mu.Unlock()
+	if j.client.sessionEpoch == j.epoch {
+		j.jar.SetCookies(u, cookies)
+	}
+}
+
+func (c *Client) sessionIs(epoch uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionEpoch == epoch
+}
+
 func (c *Client) clearSession() { c.replaceSession(newManagedJar()) }
 
-func (c *Client) replaceSession(jar http.CookieJar) {
-	c.mu.Lock()
+func (c *Client) resetSessionLocked(jar http.CookieJar) {
 	c.loggedInUser, c.loginUser, c.loginPass = "", "", ""
 	c.expectedUser = ""
 	c.assertLoggedIn = false
-	c.mu.Unlock()
-	c.InvalidateAllTokens()
-	c.jarMu.Lock()
+	c.sessionEpoch++
+	c.tokens = make(map[TokenType]string)
+	c.tokenEpoch++
 	c.activeJar = jar
-	c.jarMu.Unlock()
+}
+
+func (c *Client) replaceSession(jar http.CookieJar) {
+	c.mu.Lock()
+	c.resetSessionLocked(jar)
+	c.mu.Unlock()
 	if c.onCookiesChange != nil {
 		c.onCookiesChange(jar)
 	}
+}
+
+func (c *Client) beginLogin(noCache bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cachedLogin := c.tokens[TokenLogin]
+	c.resetSessionLocked(c.activeJar)
+	if !noCache && cachedLogin != "" {
+		c.tokens[TokenLogin] = cachedLogin
+	}
+}
+
+// SetBaseURL switches Action endpoints and discards the prior site session.
+// Requests already in flight cannot update the new endpoint's cookies or tokens.
+func (c *Client) SetBaseURL(endpoint string) error {
+	u, err := parseActionEndpoint(endpoint)
+	if err != nil {
+		return err
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.mu.Lock()
+	if c.endpoint.String() == u.String() {
+		c.mu.Unlock()
+		return nil
+	}
+	c.endpoint = u
+	jar := newManagedJar()
+	c.resetSessionLocked(jar)
+	c.mu.Unlock()
+	if c.onCookiesChange != nil {
+		c.onCookiesChange(jar)
+	}
+	return nil
 }
 
 // ClientLogin implements the single-step browser API login workflow in Go.
@@ -157,7 +267,7 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	c.InvalidateToken(TokenLogin)
+	c.beginLogin(true)
 	p := make(map[string]any, len(extra)+4)
 	for k, v := range extra {
 		p[k] = v

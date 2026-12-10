@@ -54,7 +54,7 @@ func WithTimeout(d time.Duration) Option {
 		if c.hc == nil {
 			return
 		}
-		if d > 0 {
+		if d >= 0 {
 			c.hc.Timeout = d
 		}
 	}
@@ -93,20 +93,39 @@ func WithRetryPolicy(policy RetryPolicy) Option {
 	return func(c *Client) { c.retryPolicy = policy }
 }
 
+// WithMaxResponseBytes sets the Action response size limit. Zero disables it.
+func WithMaxResponseBytes(n int64) Option {
+	return func(c *Client) {
+		if n >= 0 {
+			c.maxResponseBytes = n
+		}
+	}
+}
+
+// WithNodeFormEncoding sends Action POSTs as multipart, as wiki-saikou does.
+func WithNodeFormEncoding() Option {
+	return func(c *Client) { c.nodeForm = true }
+}
+
 type Client struct {
-	hooks           Hooks
-	jarMu           sync.RWMutex
-	activeJar       http.CookieJar
-	expectedUser    string
-	tokenEpoch      uint64
-	tokenRevision   map[TokenType]uint64
-	origin          string
-	retryPolicy     RetryPolicy
-	defaultParams   url.Values
-	requestHeaders  http.Header
-	onCookiesChange func(http.CookieJar)
-	assertLoggedIn  bool
-	authMu          sync.Mutex
+	hooks            Hooks
+	activeJar        http.CookieJar
+	expectedUser     string
+	tokenEpoch       uint64
+	tokenRevision    map[TokenType]uint64
+	origin           string
+	retryPolicy      RetryPolicy
+	defaultParams    url.Values
+	requestHeaders   http.Header
+	onCookiesChange  func(http.CookieJar)
+	assertLoggedIn   bool
+	authMu           sync.Mutex
+	sessionEpoch     uint64
+	reloginVersion   uint64
+	loginConfig      loginConfig
+	nodeForm         bool
+	maxResponseBytes int64
+	headerOrigin     string
 
 	endpoint *url.URL
 	hc       *http.Client
@@ -134,16 +153,18 @@ func New(endpoint string, opts ...Option) *Client {
 	return c
 }
 
-func NewClient(endpoint string, opts ...Option) (*Client, error) {
+func parseActionEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	if (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
 		return nil, fmt.Errorf("invalid endpoint URL (expect an absolute HTTP(S) URL without credentials)")
 	}
-	if !strings.HasSuffix(u.Path, "api.php") {
-		return nil, fmt.Errorf("invalid endpoint path (expect .../api.php): %q", u.Path)
+	return u, nil
+}
+
+func NewClient(endpoint string, opts ...Option) (*Client, error) {
+	u, err := parseActionEndpoint(endpoint)
+	if err != nil {
+		return nil, err
 	}
 
 	jar := newManagedJar()
@@ -153,14 +174,16 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 
 	c := &Client{
-		endpoint:        u,
-		hc:              hc,
-		ua:              "mwapi-go/0.1",
-		throwOnApiError: false,
-		keepLogin:       true,
-		reloginRetry:    3,
-		tokenRetry:      3,
-		tokens:          map[TokenType]string{},
+		endpoint:         u,
+		headerOrigin:     u.Scheme + "://" + u.Host,
+		maxResponseBytes: 32 << 20,
+		hc:               hc,
+		ua:               "mwapi-go/0.1",
+		throwOnApiError:  false,
+		keepLogin:        true,
+		reloginRetry:     3,
+		tokenRetry:       3,
+		tokens:           map[TokenType]string{},
 	}
 
 	for _, opt := range opts {
@@ -222,14 +245,17 @@ type doOptions struct {
 
 	skipAssert  bool
 	skipRelogin bool
+	session     *uint64
+	forceAPIErr bool
 }
 
 func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*Response, error) {
-	np, err := normalizeParams(p)
+	np, err := normalizeActionParams(p, c.nodeForm && method == http.MethodPost)
 	if err != nil {
 		return nil, err
 	}
 
+	np.Values = cloneValues(np.Values)
 	for key, value := range c.defaultParams {
 		if !np.explicit[key] {
 			np.Values[key] = append([]string(nil), value...)
@@ -239,39 +265,21 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 	meta := strings.ToLower(np.Values.Get("meta"))
 	typ := strings.ToLower(np.Values.Get("type"))
 
-	// Keep-login: inject assertuser=username, but never for login or login-token.
-	shouldSkipAssert := opt.skipAssert
-	if action == "login" || action == "clientlogin" || action == "logout" {
-		shouldSkipAssert = true
-	}
-	if action == "query" && meta == "tokens" && strings.Contains(typ, "login") {
-		shouldSkipAssert = true
-	}
-	if !shouldSkipAssert {
-		c.mu.Lock()
-		user := c.loggedInUser
-		if c.expectedUser != "" {
-			user = c.expectedUser
-		}
-		assertLoggedIn := c.assertLoggedIn
+	shouldSkipAssert := opt.skipAssert || action == "login" || action == "clientlogin" || action == "logout" ||
+		(action == "query" && meta == "tokens" && strings.Contains(typ, "login"))
+	c.mu.Lock()
+	session := c.sessionEpoch
+	if opt.session != nil && session != *opt.session {
 		c.mu.Unlock()
-		if !np.explicit["assertuser"] && !np.explicit["assert"] && np.Values.Get("assertuser") == "" && np.Values.Get("assert") == "" {
-			if user != "" && assertLoggedIn {
-				np.Values.Set("assertuser", user)
-			} else if assertLoggedIn {
-				np.Values.Set("assert", "user")
-			}
-		}
+		return nil, ErrSessionChanged
 	}
-
 	maxRelogin := 0
-	if !opt.skipRelogin && !shouldSkipAssert && (np.Values.Get("assert") != "" || np.Values.Get("assertuser") != "") {
-		c.mu.Lock()
-		if c.assertLoggedIn && c.loginUser != "" && c.loginPass != "" {
-			maxRelogin = c.reloginRetry
-		}
-		c.mu.Unlock()
+	explicitAssert := np.explicit["assertuser"] || np.explicit["assert"] || np.Values.Has("assertuser") || np.Values.Has("assert") ||
+		c.endpoint.Query().Has("assertuser") || c.endpoint.Query().Has("assert")
+	if !opt.skipRelogin && !shouldSkipAssert && c.assertLoggedIn && c.loginUser != "" {
+		maxRelogin = c.loginConfig.reloginAttempts
 	}
+	c.mu.Unlock()
 
 	if len(np.Files) > 0 && (maxRelogin > 0 || opt.retry.Attempts > 1) {
 		np, err = snapshotFiles(np)
@@ -288,23 +296,45 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 				return nil, err
 			}
 			c.mu.Lock()
-			epoch := c.tokenEpoch
+			if c.sessionEpoch != session {
+				c.mu.Unlock()
+				return nil, ErrSessionChanged
+			}
+			st := requestState{endpoint: c.endpoint, jar: c.activeJar, session: session}
+			epoch, version := c.tokenEpoch, c.reloginVersion
+			wire := np
+			hasAssert := explicitAssert
+			if !shouldSkipAssert && !explicitAssert && c.assertLoggedIn {
+				wire.Values = cloneValues(np.Values)
+				if c.loggedInUser != "" {
+					wire.Values.Set("assertuser", c.loggedInUser)
+				} else {
+					wire.Values.Set("assert", "user")
+				}
+				hasAssert = true
+			}
 			c.mu.Unlock()
-			resp, err := c.doOnce(ctx, method, np, opt.headers, opt.hooks)
+			resp, err := c.doOnce(ctx, method, wire, opt.headers, opt.hooks, st)
 			if resp != nil {
 				resp.tokenEpoch = epoch
 			}
 			apiErr, _ := IsMediaWikiApiError(err)
-			assertionFailed := apiErr != nil && isAssertUserFailedCode(apiErr.Code)
-			if err == nil && isAssertUserFailedCode(responseErrorCode(resp)) {
-				assertionFailed = true
+			if err == nil && resp != nil {
 				apiErr = responseApiError(resp)
+				if opt.forceAPIErr && apiErr != nil {
+					err = apiErr
+				}
+			}
+			assertionFailed := hasAssert && apiErr != nil && apiErr.hasCode(isAssertUserFailedCode)
+
+			if errors.Is(err, ErrSessionChanged) {
+				return resp, err
 			}
 			if assertionFailed {
 				if attempt == maxRelogin || maxRelogin == 0 {
 					return resp, err
 				}
-				if recoveryErr := c.Relogin(ctx); recoveryErr != nil {
+				if recoveryErr := c.recoverSession(ctx, session, version); recoveryErr != nil {
 					return resp, errors.Join(apiErr, recoveryErr)
 				}
 				break
@@ -322,22 +352,30 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 	return nil, fmt.Errorf("MediaWiki session recovery exhausted")
 }
 
-func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header, hooks Hooks) (*Response, error) {
-	req, err := c.buildRequest(ctx, method, np.replay())
+func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header, hooks Hooks, st requestState) (*Response, error) {
+	req, err := c.buildRequest(ctx, method, np.replay(), st.endpoint)
 	if err != nil {
 		return nil, err
 	}
 
-	for _, h := range []http.Header{c.requestHeaders, headers} {
+	crossSite := st.endpoint.Scheme+"://"+st.endpoint.Host != c.headerOrigin
+	for i, h := range []http.Header{c.requestHeaders, headers} {
 		for k, values := range h {
-			req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), values...)
+			key := http.CanonicalHeaderKey(k)
+			if i == 0 && crossSite && (key == "Authorization" || key == "Cookie" || key == "Proxy-Authorization") {
+				continue
+			}
+			req.Header[key] = append([]string(nil), values...)
 		}
 	}
 	if err := runHooks(req, "before request", c.hooks.BeforeRequest, hooks.BeforeRequest); err != nil {
 		return nil, err
 	}
+	if !c.sessionIs(st.session) {
+		return nil, ErrSessionChanged
+	}
 	hc := *c.hc
-	hc.Jar = c.CookieJar()
+	hc.Jar = sessionJar{client: c, jar: st.jar, epoch: st.session}
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -347,8 +385,11 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 			res.Body.Close()
 		}
 	}()
+	if !c.sessionIs(st.session) {
+		return nil, ErrSessionChanged
+	}
 	if c.onCookiesChange != nil && len(res.Header.Values("Set-Cookie")) > 0 {
-		c.onCookiesChange(hc.Jar)
+		c.onCookiesChange(st.jar)
 	}
 
 	if err := runHooks(res, "after raw response", c.hooks.AfterRawResponse, hooks.AfterRawResponse); err != nil {
@@ -357,15 +398,14 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	if res.Body == nil {
 		res.Body = http.NoBody
 	}
-	const maxBody = 32 << 20 // 32MiB
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	body, err := readResponseBody(res.Body, c.maxResponseBytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read MediaWiki Action response: %w", err)
+	}
+	if !c.sessionIs(st.session) {
+		return nil, ErrSessionChanged
 	}
 
-	if len(body) > maxBody {
-		return nil, fmt.Errorf("MediaWiki response exceeds %d bytes", maxBody)
-	}
 	resp := &Response{
 		StatusCode: res.StatusCode,
 		Header:     res.Header.Clone(),
@@ -393,8 +433,8 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	return resp, nil
 }
 
-func (c *Client) buildRequest(ctx context.Context, method string, np normalizedParams) (*http.Request, error) {
-	base := *c.endpoint
+func (c *Client) buildRequest(ctx context.Context, method string, np normalizedParams, endpoint *url.URL) (*http.Request, error) {
+	base := *endpoint
 	baseQuery := base.Query()
 	if c.origin != "" && !baseQuery.Has("origin") && !np.Values.Has("origin") {
 		baseQuery.Set("origin", c.origin)
@@ -411,6 +451,11 @@ func (c *Client) buildRequest(ctx context.Context, method string, np normalizedP
 		return req, nil
 	}
 
+	if c.nodeForm && np.Values.Has("origin") {
+		baseQuery.Set("origin", np.Values.Get("origin"))
+		np.Values = cloneValues(np.Values)
+		np.Values.Del("origin")
+	}
 	// POST: body wins if the same key exists in endpoint query.
 	if len(np.Values) > 0 {
 		for k := range np.Values {
@@ -422,16 +467,17 @@ func (c *Client) buildRequest(ctx context.Context, method string, np normalizedP
 	var body io.Reader
 	contentType := "application/x-www-form-urlencoded"
 
-	if len(np.Files) == 0 {
+	if len(np.Files) == 0 && !c.nodeForm {
 		body = strings.NewReader(np.Values.Encode())
 	} else {
 		var buf bytes.Buffer
 		w := multipart.NewWriter(&buf)
 		for k, vs := range np.Values {
-			if len(vs) == 0 {
-				continue
+			for _, v := range vs {
+				if err := w.WriteField(k, v); err != nil {
+					return nil, err
+				}
 			}
-			_ = w.WriteField(k, vs[0])
 		}
 		for _, f := range np.Files {
 			filename := f.File.Filename
