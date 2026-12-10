@@ -1,0 +1,117 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestCLISession(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("WIKISAIKOU_PASSWORD", "not-used")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+		}
+		switch {
+		case r.Form.Get("type") == "login":
+			fmt.Fprint(w, `{"query":{"tokens":{"logintoken":"a"}}}`)
+		case r.Form.Get("action") == "login":
+			if r.Form.Get("lgname") != "Alice@cli" || r.Form.Get("lgpassword") != "example-secret" {
+				t.Error("unexpected credentials")
+			}
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "alice", Path: "/"})
+			fmt.Fprint(w, `{"login":{"result":"Success","lgusername":"Alice"}}`)
+		case r.Form.Get("type") == "csrf":
+			fmt.Fprint(w, `{"query":{"tokens":{"csrftoken":"b"}}}`)
+		case r.Form.Get("action") == "logout":
+			if r.Form.Get("token") != "b" {
+				t.Error("missing logout token")
+			}
+			fmt.Fprint(w, `{"logout":""}`)
+		case r.Form.Get("action") == "error":
+			fmt.Fprint(w, `{"error":{"code":"test-error","info":"Message"}}`)
+		default:
+			c, err := r.Cookie("session")
+			if err != nil || c.Value != "alice" || r.Form.Get("assertuser") != "Alice" {
+				t.Error("missing saved session or assertion")
+			}
+			if r.Method != http.MethodPost || r.Form.Get("list") != "a|b" {
+				t.Error("expected POST with MediaWiki pipe-separated params")
+			}
+			fmt.Fprint(w, `{"query":{"userinfo":{"name":"Alice"}}}`)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	in := strings.NewReader("example-secret\r\n")
+	var out, stderr bytes.Buffer
+	if err := run(ctx, []string{"login", "--endpoint", srv.URL, "--username", "Alice@cli", "--profile", "example", "--password-stdin"}, in, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if out.Len() != 0 || !strings.Contains(stderr.String(), "Logged in as Alice") {
+		t.Fatal("expected login diagnostics only on stderr")
+	}
+	p, err := profilePath("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || bytes.Contains(data, []byte("example-secret")) {
+		t.Fatal("password was saved, or profile could not be read")
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(p)
+		if err != nil || st.Mode().Perm() != 0600 {
+			t.Fatal("profile must be writable and readable by its owner only")
+		}
+	}
+	if err := run(ctx, []string{"api", "--profile", "example", "--method", "POST", "action=query", "list=a", "list=b"}, in, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != "{\"query\":{\"userinfo\":{\"name\":\"Alice\"}}}\n" {
+		t.Fatalf("unexpected API output: %q", got)
+	}
+	out.Reset()
+	if err := run(ctx, []string{"api", "--endpoint", srv.URL, "action=error"}, in, &out, &stderr); err == nil || !strings.Contains(out.String(), "test-error") {
+		t.Fatal("API errors should preserve JSON and return an error")
+	}
+	if err := run(ctx, []string{"logout", "--profile", "example"}, in, &out, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatal("local profile was not removed")
+	}
+}
+
+func TestCLIRejectsUnsafeSessionTargets(t *testing.T) {
+	if _, err := profilePath("../other"); err == nil {
+		t.Fatal("expected invalid profile name")
+	}
+	if _, err := newClient("http://example.org/w/api.php", true); err == nil {
+		t.Fatal("credentials must not go over cleartext HTTP on a remote host")
+	}
+	dest := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("cross-origin redirect should not be followed")
+		fmt.Fprint(w, "{}")
+	}))
+	defer dest.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, dest.URL, http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	if err := run(context.Background(), []string{"api", "--endpoint", srv.URL, "action=query"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
+		t.Fatal("cross-origin redirect should return an error")
+	}
+}
