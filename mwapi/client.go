@@ -99,6 +99,7 @@ type Client struct {
 	activeJar       http.CookieJar
 	expectedUser    string
 	tokenEpoch      uint64
+	tokenRevision   map[TokenType]uint64
 	origin          string
 	retryPolicy     RetryPolicy
 	defaultParams   url.Values
@@ -263,10 +264,13 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 		}
 	}
 
-	var lastErr error
 	maxRelogin := 0
-	if !opt.skipRelogin && !shouldSkipAssert {
-		maxRelogin = c.reloginRetry
+	if !opt.skipRelogin && !shouldSkipAssert && (np.Values.Get("assert") != "" || np.Values.Get("assertuser") != "") {
+		c.mu.Lock()
+		if c.assertLoggedIn && c.loginUser != "" && c.loginPass != "" {
+			maxRelogin = c.reloginRetry
+		}
+		c.mu.Unlock()
 	}
 
 	if len(np.Files) > 0 && (maxRelogin > 0 || opt.retry.Attempts > 1) {
@@ -275,47 +279,47 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 			return nil, err
 		}
 	}
+	// General failures consume one budget for the entire operation, including
+	// any session recovery. A rejected assertion itself is handled separately.
+	regularRetries := 0
 	for attempt := 0; attempt <= maxRelogin; attempt++ {
-		resp, err := executeRetry(ctx, opt.retry, func() (*Response, error) { return c.doOnce(ctx, method, np, opt.headers, opt.hooks) })
-		if err == nil {
-			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt < maxRelogin {
-				lastErr = &MediaWikiApiError{
-					Code:       code,
-					Message:    "assertuser failed",
-					HTTPStatus: resp.StatusCode,
-					Response:   resp,
-				}
-				if err2 := c.Relogin(ctx); err2 != nil {
-					return resp, errors.Join(lastErr, err2)
-				}
-				continue
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt == maxRelogin {
-				return resp, &MediaWikiApiError{
-					Code:       code,
-					Message:    "assertuser failed",
-					HTTPStatus: resp.StatusCode,
-					Response:   resp,
-				}
+			c.mu.Lock()
+			epoch := c.tokenEpoch
+			c.mu.Unlock()
+			resp, err := c.doOnce(ctx, method, np, opt.headers, opt.hooks)
+			if resp != nil {
+				resp.tokenEpoch = epoch
 			}
-			return resp, nil
+			apiErr, _ := IsMediaWikiApiError(err)
+			assertionFailed := apiErr != nil && isAssertUserFailedCode(apiErr.Code)
+			if err == nil && isAssertUserFailedCode(responseErrorCode(resp)) {
+				assertionFailed = true
+				apiErr = responseApiError(resp)
+			}
+			if assertionFailed {
+				if attempt == maxRelogin || maxRelogin == 0 {
+					return resp, err
+				}
+				if recoveryErr := c.Relogin(ctx); recoveryErr != nil {
+					return resp, errors.Join(apiErr, recoveryErr)
+				}
+				break
+			}
+			if err == nil || regularRetries+1 >= opt.retry.Attempts || opt.retry.ShouldRetry == nil || !opt.retry.ShouldRetry(err, regularRetries) {
+				return resp, err
+			}
+			if err := waitRetry(ctx, opt.retry, err, regularRetries); err != nil {
+				return resp, err
+			}
+			regularRetries++
 		}
-		lastErr = err
-
-		e, ok := IsMediaWikiApiError(err)
-		if !ok || e.Code == "" || !isAssertUserFailedCode(e.Code) {
-			return resp, err
-		}
-		if attempt == maxRelogin {
-			return resp, err
-		}
-		if err2 := c.Relogin(ctx); err2 != nil {
-			return resp, errors.Join(err, err2)
-		}
-		// Retry the original request after relogin.
 	}
 
-	return nil, lastErr
+	return nil, fmt.Errorf("MediaWiki session recovery exhausted")
 }
 
 func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header, hooks Hooks) (*Response, error) {

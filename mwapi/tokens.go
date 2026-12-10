@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -22,72 +23,108 @@ type PostWithTokenOptions struct {
 
 func (c *Client) InvalidateToken(tokenType TokenType) {
 	c.mu.Lock()
-	delete(c.tokens, tokenType)
+	c.invalidateTokenLocked(tokenType)
 	c.mu.Unlock()
+}
+
+func (c *Client) invalidateTokenLocked(t TokenType) {
+	if c.tokenRevision == nil {
+		c.tokenRevision = make(map[TokenType]uint64)
+	}
+	c.tokenRevision[t]++
+	delete(c.tokens, t)
 }
 
 func (c *Client) InvalidateAllTokens() {
 	c.mu.Lock()
-	c.tokens = map[TokenType]string{}
+	c.tokens = make(map[TokenType]string)
 	c.tokenEpoch++
 	c.mu.Unlock()
 }
 
 func (c *Client) GetToken(ctx context.Context, tokenType TokenType) (string, error) {
+	return c.getToken(ctx, tokenType, false)
+}
+
+// GetFreshToken bypasses cached tokens and shares concurrent forced refreshes.
+func (c *Client) GetFreshToken(ctx context.Context, tokenType TokenType) (string, error) {
+	return c.getToken(ctx, tokenType, true)
+}
+
+func (c *Client) getToken(ctx context.Context, t TokenType, force bool) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	c.mu.Lock()
-	if tok := c.tokens[tokenType]; tok != "" {
+	if tok := c.tokens[t]; !force && tok != "" {
 		c.mu.Unlock()
 		return tok, nil
 	}
-	epoch := c.tokenEpoch
+	epoch, revision := c.tokenEpoch, c.tokenRevision[t]
 	c.mu.Unlock()
 
-	// Prevent token stampede within a single process.
-	ch := c.tokenSF().DoChan(fmt.Sprintf("token:%s:%d", tokenType, epoch), func() (any, error) {
+	key := fmt.Sprintf("token:%s:%d:%d", t, epoch, revision)
+	if force {
+		key = fmt.Sprintf("refresh:%s:%d", t, epoch)
+	}
+	ch := c.tokenSF().DoChan(key, func() (any, error) {
 		c.mu.Lock()
-		if tok := c.tokens[tokenType]; tok != "" {
+		if c.tokenEpoch != epoch {
+			c.mu.Unlock()
+			return "", fmt.Errorf("MediaWiki session changed while fetching token")
+		}
+		if force {
+			c.invalidateTokenLocked(t)
+			revision = c.tokenRevision[t]
+		} else if tok := c.tokens[t]; tok != "" {
 			c.mu.Unlock()
 			return tok, nil
 		}
 		c.mu.Unlock()
 
-		resp, err := c.Post(ctx, map[string]any{
-			"action": "query",
-			"meta":   "tokens",
-			"type":   string(tokenType),
-		})
+		// Waiters cancel independently. The shared HTTP operation is bounded by
+		// the configured client timeout, with a fallback for custom clients.
+		timeout := c.hc.Timeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		resp, err := c.do(shared, http.MethodPost, map[string]any{"action": "query", "meta": "tokens", "type": string(t)}, doOptions{})
 		if err != nil {
 			return "", err
 		}
-
-		if err := responseApiError(resp); err != nil {
-			return "", err
-		}
-		tok, err := extractToken(resp.Raw, tokenType)
-		if err != nil {
-			return "", err
-		}
-
-		c.mu.Lock()
-		if epoch != c.tokenEpoch && tokenType == TokenLogin {
-			c.mu.Unlock()
-			return "", fmt.Errorf("MediaWiki session changed while fetching token")
-		}
-		if epoch == c.tokenEpoch {
-			c.tokens[tokenType] = tok
-		}
-		c.mu.Unlock()
-		return tok, nil
+		return c.storeTokenResponse(resp, revision, t)
 	})
 	select {
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case result := <-ch:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if result.Err != nil {
 			return "", result.Err
 		}
 		return result.Val.(string), nil
 	}
+}
+
+func (c *Client) storeTokenResponse(resp *Response, revision uint64, t TokenType) (string, error) {
+	if err := responseApiError(resp); err != nil {
+		return "", err
+	}
+	token, err := extractToken(resp.Raw, t)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if resp.tokenEpoch != c.tokenEpoch || revision != c.tokenRevision[t] {
+		return "", fmt.Errorf("MediaWiki token was invalidated while being fetched")
+	}
+	c.tokens[t] = token
+	return token, nil
 }
 
 func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, opt *PostWithTokenOptions) (*Response, error) {
@@ -136,10 +173,7 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, 
 		if err := ctx.Err(); err != nil {
 			return resp, err
 		}
-		if noCache {
-			c.InvalidateToken(tokenType)
-		}
-		tok, err := c.GetToken(ctx, tokenType)
+		tok, err := c.getToken(ctx, tokenType, noCache)
 		if err == nil {
 			p2 := map[string]any{}
 			for k, v := range np.Values {
@@ -239,6 +273,12 @@ func (c *Client) FetchTokens(ctx context.Context, types ...TokenType) (map[Token
 	if len(types) == 0 {
 		return out, nil
 	}
+	c.mu.Lock()
+	revisions := make(map[TokenType]uint64, len(types))
+	for _, t := range types {
+		revisions[t] = c.tokenRevision[t]
+	}
+	c.mu.Unlock()
 	params := url.Values{"action": {"query"}, "meta": {"tokens"}}
 	for _, t := range types {
 		params.Add("type", string(t))
@@ -251,7 +291,7 @@ func (c *Client) FetchTokens(ctx context.Context, types ...TokenType) (map[Token
 		return nil, err
 	}
 	for _, t := range types {
-		value, err := extractToken(resp.Raw, t)
+		value, err := c.storeTokenResponse(resp, revisions[t], t)
 		if err != nil {
 			return nil, err
 		}

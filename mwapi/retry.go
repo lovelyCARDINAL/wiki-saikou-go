@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"syscall"
@@ -55,8 +56,14 @@ func retryMetadata(err error) (int, http.Header) {
 // IsRetryableTransportError is intended for reads. Opting in for a write
 // can replay a request whose first response was lost after the server committed.
 func IsRetryableTransportError(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) {
 		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		// net/http also wraps its own client timeout as DeadlineExceeded.
+		// The retry loop checks the caller's context before attempting again.
+		var requestErr *url.Error
+		return errors.As(err, &requestErr) && requestErr.Timeout()
 	}
 	if status, _ := retryMetadata(err); status != 0 {
 		return status == 429 || status >= 500

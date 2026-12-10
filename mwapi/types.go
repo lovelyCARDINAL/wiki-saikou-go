@@ -26,6 +26,7 @@ type Envelope struct {
 }
 
 type Response struct {
+	tokenEpoch uint64
 	StatusCode int
 	Header     http.Header
 	Envelope
