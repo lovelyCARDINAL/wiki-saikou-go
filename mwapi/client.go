@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
@@ -31,7 +33,8 @@ func WithUserAgent(ua string) Option {
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
-			c.hc = hc
+			local := *hc
+			c.hc = &local
 		}
 	}
 }
@@ -86,7 +89,24 @@ func WithTokenRetry(n int) Option {
 	}
 }
 
+// WithRetryPolicy configures opt-in general retries for Get and Post.
+func WithRetryPolicy(policy RetryPolicy) Option {
+	return func(c *Client) { c.retryPolicy = policy }
+}
+
 type Client struct {
+	jarMu           sync.RWMutex
+	activeJar       http.CookieJar
+	expectedUser    string
+	tokenEpoch      uint64
+	origin          string
+	retryPolicy     RetryPolicy
+	defaultParams   url.Values
+	requestHeaders  http.Header
+	onCookiesChange func(http.CookieJar)
+	assertLoggedIn  bool
+	authMu          sync.Mutex
+
 	endpoint *url.URL
 	hc       *http.Client
 	ua       string
@@ -118,8 +138,8 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid endpoint URL (expect full URL): %q", endpoint)
+	if (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
+		return nil, fmt.Errorf("invalid endpoint URL (expect an absolute HTTP(S) URL without credentials)")
 	}
 	if !strings.HasSuffix(u.Path, "api.php") {
 		return nil, fmt.Errorf("invalid endpoint path (expect .../api.php): %q", u.Path)
@@ -156,18 +176,46 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		c.hc.Jar = jar2
 	}
 
+	c.activeJar = c.hc.Jar
 	return c, nil
 }
 
 func (c *Client) Get(ctx context.Context, p any) (*Response, error) {
-	return c.do(ctx, http.MethodGet, p, doOptions{})
+	return c.GetWithOptions(ctx, p, nil)
 }
 
 func (c *Client) Post(ctx context.Context, p any) (*Response, error) {
-	return c.do(ctx, http.MethodPost, p, doOptions{})
+	return c.PostWithOptions(ctx, p, nil)
+}
+
+type RequestOptions struct {
+	Retry   *RetryPolicy
+	Headers http.Header
+}
+
+func (c *Client) GetWithOptions(ctx context.Context, p any, opt *RequestOptions) (*Response, error) {
+	return c.request(ctx, http.MethodGet, p, opt)
+}
+func (c *Client) PostWithOptions(ctx context.Context, p any, opt *RequestOptions) (*Response, error) {
+	return c.request(ctx, http.MethodPost, p, opt)
+}
+
+func (c *Client) request(ctx context.Context, method string, p any, opt *RequestOptions) (*Response, error) {
+	policy := c.retryPolicy
+	var header http.Header
+	if opt != nil {
+		if opt.Retry != nil {
+			policy = *opt.Retry
+		}
+		header = opt.Headers
+	}
+	return c.do(ctx, method, p, doOptions{headers: header, retry: policy})
 }
 
 type doOptions struct {
+	retry   RetryPolicy
+	headers http.Header
+
 	skipAssert  bool
 	skipRelogin bool
 }
@@ -178,35 +226,54 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 		return nil, err
 	}
 
+	for key, value := range c.defaultParams {
+		if !np.explicit[key] {
+			np.Values[key] = append([]string(nil), value...)
+		}
+	}
 	action := strings.ToLower(np.Values.Get("action"))
 	meta := strings.ToLower(np.Values.Get("meta"))
 	typ := strings.ToLower(np.Values.Get("type"))
 
 	// Keep-login: inject assertuser=username, but never for login or login-token.
 	shouldSkipAssert := opt.skipAssert
-	if action == "login" {
+	if action == "login" || action == "clientlogin" || action == "logout" {
 		shouldSkipAssert = true
 	}
 	if action == "query" && meta == "tokens" && strings.Contains(typ, "login") {
 		shouldSkipAssert = true
 	}
-	if c.keepLogin && !shouldSkipAssert {
+	if !shouldSkipAssert {
 		c.mu.Lock()
 		user := c.loggedInUser
+		if c.expectedUser != "" {
+			user = c.expectedUser
+		}
+		assertLoggedIn := c.assertLoggedIn
 		c.mu.Unlock()
-		if user != "" && np.Values.Get("assertuser") == "" {
-			np.Values.Set("assertuser", user)
+		if !np.explicit["assertuser"] && !np.explicit["assert"] && np.Values.Get("assertuser") == "" && np.Values.Get("assert") == "" {
+			if user != "" && assertLoggedIn {
+				np.Values.Set("assertuser", user)
+			} else if assertLoggedIn {
+				np.Values.Set("assert", "user")
+			}
 		}
 	}
 
 	var lastErr error
 	maxRelogin := 0
-	if !opt.skipRelogin {
+	if !opt.skipRelogin && !shouldSkipAssert {
 		maxRelogin = c.reloginRetry
 	}
 
+	if len(np.Files) > 0 && (maxRelogin > 0 || opt.retry.Attempts > 1) {
+		np, err = snapshotFiles(np)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for attempt := 0; attempt <= maxRelogin; attempt++ {
-		resp, err := c.doOnce(ctx, method, np)
+		resp, err := executeRetry(ctx, opt.retry, func() (*Response, error) { return c.doOnce(ctx, method, np, opt.headers) })
 		if err == nil {
 			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt < maxRelogin {
 				lastErr = &MediaWikiApiError{
@@ -248,24 +315,37 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 	return nil, lastErr
 }
 
-func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams) (*Response, error) {
-	req, err := c.buildRequest(ctx, method, np)
+func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header) (*Response, error) {
+	req, err := c.buildRequest(ctx, method, np.replay())
 	if err != nil {
 		return nil, err
 	}
 
-	res, err := c.hc.Do(req)
+	for _, h := range []http.Header{c.requestHeaders, headers} {
+		for k, values := range h {
+			req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), values...)
+		}
+	}
+	hc := *c.hc
+	hc.Jar = c.CookieJar()
+	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
+	if c.onCookiesChange != nil && len(res.Header.Values("Set-Cookie")) > 0 {
+		c.onCookiesChange(hc.Jar)
+	}
 
 	const maxBody = 32 << 20 // 32MiB
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	if err != nil {
 		return nil, err
 	}
 
+	if len(body) > maxBody {
+		return nil, fmt.Errorf("MediaWiki response exceeds %d bytes", maxBody)
+	}
 	resp := &Response{
 		StatusCode: res.StatusCode,
 		Header:     res.Header.Clone(),
@@ -273,7 +353,7 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams)
 	}
 
 	// Best-effort parse the minimal envelope fields.
-	_ = json.Unmarshal(body, &resp.Envelope)
+	decodeErr := json.Unmarshal(body, &resp.Envelope)
 
 	if c.throwOnApiError {
 		if apiErr := responseApiError(resp); apiErr != nil {
@@ -281,12 +361,21 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams)
 		}
 	}
 
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return resp, &HTTPError{StatusCode: res.StatusCode, Header: resp.Header, Cause: decodeErr}
+	}
+	if decodeErr != nil {
+		return resp, fmt.Errorf("decode MediaWiki Action response: %w", decodeErr)
+	}
 	return resp, nil
 }
 
 func (c *Client) buildRequest(ctx context.Context, method string, np normalizedParams) (*http.Request, error) {
 	base := *c.endpoint
 	baseQuery := base.Query()
+	if c.origin != "" && !baseQuery.Has("origin") && !np.Values.Has("origin") {
+		baseQuery.Set("origin", c.origin)
+	}
 
 	if method == http.MethodGet {
 		merged := mergeQuery(baseQuery, np.Values, nil)
@@ -326,7 +415,14 @@ func (c *Client) buildRequest(ctx context.Context, method string, np normalizedP
 			if filename == "" {
 				filename = f.Field
 			}
-			fw, err := w.CreateFormFile(f.Field, filename)
+			header := make(textproto.MIMEHeader)
+			header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": f.Field, "filename": filename}))
+			contentType := f.File.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			header.Set("Content-Type", contentType)
+			fw, err := w.CreatePart(header)
 			if err != nil {
 				_ = w.Close()
 				return nil, err

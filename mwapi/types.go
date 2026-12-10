@@ -36,3 +36,7 @@ type Response struct {
 func (r *Response) Into(out any) error {
 	return json.Unmarshal(r.Raw, out)
 }
+
+// Bytes returns a copy of the response body, including non-JSON REST bodies.
+func (r *Response) Bytes() []byte { return append([]byte(nil), r.Raw...) }
+func (r *Response) Text() string  { return string(r.Raw) }

@@ -25,13 +25,15 @@ type fileField struct {
 }
 
 type normalizedParams struct {
-	Values url.Values
-	Files  []fileField
+	explicit map[string]bool
+	Values   url.Values
+	Files    []fileField
 }
 
 func normalizeParams(p any) (normalizedParams, error) {
 	var np normalizedParams
 	np.Values = url.Values{}
+	np.explicit = map[string]bool{}
 
 	switch v := p.(type) {
 	case nil:
@@ -50,6 +52,7 @@ func normalizeParams(p any) (normalizedParams, error) {
 		}
 	case map[string]any:
 		for k, val := range v {
+			np.explicit[k] = true
 			if err := addAny(&np, k, val); err != nil {
 				return normalizedParams{}, err
 			}
@@ -78,6 +81,9 @@ func normalizeParams(p any) (normalizedParams, error) {
 		}
 	}
 
+	for key := range np.Values {
+		np.explicit[key] = true
+	}
 	setDefaultIfMissing(np.Values, "action", "query")
 	setDefaultIfMissing(np.Values, "format", "json")
 	setDefaultIfMissing(np.Values, "formatversion", "2")
@@ -198,4 +204,40 @@ func addAny(np *normalizedParams, key string, val any) error {
 			return nil
 		}
 	}
+}
+
+// snapshotReader keeps the original bytes so multipart bodies can be replayed.
+type snapshotReader struct {
+	*bytes.Reader
+	data []byte
+}
+
+func (p normalizedParams) replay() normalizedParams {
+	if len(p.Files) == 0 {
+		return p
+	}
+	p.Files = append([]fileField(nil), p.Files...)
+	for i, f := range p.Files {
+		if r, ok := f.File.Reader.(*snapshotReader); ok {
+			p.Files[i].File.Reader = bytes.NewReader(r.data)
+		}
+	}
+	return p
+}
+func snapshotFiles(p normalizedParams) (normalizedParams, error) {
+	p.Files = append([]fileField(nil), p.Files...)
+	for i, f := range p.Files {
+		if _, ok := f.File.Reader.(*snapshotReader); ok {
+			continue
+		}
+		if f.File.Reader == nil {
+			return p, fmt.Errorf("nil upload reader for %s", f.Field)
+		}
+		data, err := io.ReadAll(f.File.Reader)
+		if err != nil {
+			return p, err
+		}
+		p.Files[i].File.Reader = &snapshotReader{bytes.NewReader(data), data}
+	}
+	return p, nil
 }

@@ -1,0 +1,189 @@
+package mwapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// RESTClient is a standalone client for MediaWiki's rest.php endpoint.
+type RESTClient struct {
+	endpoint  *url.URL
+	hc        *http.Client
+	headers   http.Header
+	retry     RetryPolicy
+	userAgent string
+}
+type RESTConfig struct {
+	BaseURL    string
+	HTTPClient *http.Client
+	Headers    http.Header
+	Retry      RetryPolicy
+	UserAgent  string
+}
+type RESTRequestOptions struct {
+	PathParams map[string]string
+	Query      url.Values
+	Headers    http.Header
+	Retry      *RetryPolicy
+}
+
+func NewRESTClient(cfg RESTConfig) (*RESTClient, error) {
+	u, err := url.Parse(strings.TrimSpace(cfg.BaseURL))
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return nil, fmt.Errorf("invalid MediaWiki REST endpoint")
+	}
+	u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+	u.ForceQuery = false
+	if !strings.HasSuffix(u.Path, "/") {
+		u.Path += "/"
+		if u.RawPath != "" {
+			u.RawPath += "/"
+		}
+	}
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	ua := cfg.UserAgent
+	if ua == "" {
+		ua = "mwapi-go/0.1"
+	}
+	return &RESTClient{u, hc, cfg.Headers.Clone(), cfg.Retry, ua}, nil
+}
+
+var placeholder = regexp.MustCompile(`\{([^{}]+)\}`)
+
+func (c *RESTClient) Request(ctx context.Context, method, path string, body any, opt *RESTRequestOptions) (*Response, error) {
+	if opt == nil {
+		opt = &RESTRequestOptions{}
+	}
+	var missing string
+	path = placeholder.ReplaceAllStringFunc(path, func(match string) string {
+		key := match[1 : len(match)-1]
+		if value, ok := opt.PathParams[key]; ok {
+			return encodeURIComponent(value)
+		}
+		missing = key
+		return ""
+	})
+	if missing != "" {
+		return nil, fmt.Errorf("missing REST path parameter %q", missing)
+	}
+	if strings.HasPrefix(path, "//") {
+		return nil, fmt.Errorf("protocol-relative REST URL is not supported")
+	}
+	ref, err := url.Parse(strings.TrimPrefix(path, "/"))
+	if err != nil || ref.User != nil || (ref.Scheme != "" && ref.Scheme != "http" && ref.Scheme != "https") {
+		return nil, fmt.Errorf("invalid REST request URL")
+	}
+	target := c.endpoint.ResolveReference(ref)
+	q := target.Query()
+	for k, v := range opt.Query {
+		q[k] = append([]string(nil), v...)
+	}
+	target.RawQuery = q.Encode()
+	var data []byte
+	var contentType string
+	switch b := body.(type) {
+	case nil:
+	case []byte:
+		data = b
+		contentType = "application/octet-stream"
+	case string:
+		data = []byte(b)
+		contentType = "text/plain; charset=utf-8"
+	case url.Values:
+		data = []byte(b.Encode())
+		contentType = "application/x-www-form-urlencoded"
+	case io.Reader:
+		data, err = io.ReadAll(b)
+		contentType = "application/octet-stream"
+	default:
+		data, err = json.Marshal(body)
+		contentType = "application/json"
+	}
+	if err != nil {
+		return nil, fmt.Errorf("encode REST request body: %w", err)
+	}
+	policy := c.retry
+	if opt.Retry != nil {
+		policy = *opt.Retry
+	}
+	return executeRetry(ctx, policy, func() (*Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", c.userAgent)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		for _, headers := range []http.Header{c.headers, opt.Headers} {
+			for k, v := range headers {
+				req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
+			}
+		}
+		// Site-level credentials must not leak to a different origin.
+		if target.Scheme != c.endpoint.Scheme || target.Host != c.endpoint.Host {
+			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
+				req.Header.Del(key)
+			}
+		}
+		raw, err := c.hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer raw.Body.Close()
+		const maxBody = 32 << 20
+		payload, err := io.ReadAll(io.LimitReader(raw.Body, maxBody+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) > maxBody {
+			return nil, fmt.Errorf("MediaWiki REST response exceeds %d bytes", maxBody)
+		}
+		res := &Response{StatusCode: raw.StatusCode, Header: raw.Header.Clone(), Raw: payload}
+		if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+			return res, &HTTPError{StatusCode: res.StatusCode, Header: res.Header}
+		}
+		return res, nil
+	})
+}
+func encodeURIComponent(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || strings.ContainsRune("-_.!~*'()", rune(c)) {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
+}
+func (c *RESTClient) Get(ctx context.Context, path string, opt *RESTRequestOptions) (*Response, error) {
+	return c.Request(ctx, http.MethodGet, path, nil, opt)
+}
+func (c *RESTClient) Delete(ctx context.Context, path string, opt *RESTRequestOptions) (*Response, error) {
+	return c.Request(ctx, http.MethodDelete, path, nil, opt)
+}
+func (c *RESTClient) Post(ctx context.Context, path string, body any, opt *RESTRequestOptions) (*Response, error) {
+	return c.Request(ctx, http.MethodPost, path, body, opt)
+}
+func (c *RESTClient) Put(ctx context.Context, path string, body any, opt *RESTRequestOptions) (*Response, error) {
+	return c.Request(ctx, http.MethodPut, path, body, opt)
+}
+func (c *RESTClient) Patch(ctx context.Context, path string, body any, opt *RESTRequestOptions) (*Response, error) {
+	return c.Request(ctx, http.MethodPatch, path, body, opt)
+}
