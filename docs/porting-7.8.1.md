@@ -70,11 +70,12 @@ hook registry are not copied.
 
 ## Node parity and Go defaults
 
-- Cookie verification clears and falls back only for expired, anonymous, or
-  wrong-user sessions (including `readapidenied` and `notloggedin`). Other
-  errors, such as `maxlag`, are returned without discarding the imported
-  cookies. `Logout` always drops local credentials and cookies; unlike the
-  Node SDK, Go also returns any server error.
+- Authentication uses a separate cookie jar until it succeeds; the active
+  cookies and identity assertion then change together. Rejected or transient
+  failures (such as `maxlag`) leave the active session unchanged. Expired,
+  anonymous or wrong-user cookies can fall back to credentials on a fresh jar.
+  `Logout` always drops local credentials and cookies; unlike the Node SDK,
+  Go also returns any server error.
 - Automatic relogin is shared across concurrent callers and can be waited
   on with independently cancellable contexts. `LoginOptions` supports extra
   login parameters, login retry policy, token cache behavior and the per-login
