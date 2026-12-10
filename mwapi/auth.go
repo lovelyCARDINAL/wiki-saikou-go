@@ -172,7 +172,7 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		}
 		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		staged := c.newAuthAttempt(newManagedJar())
+		staged := c.newCredentialAttempt()
 		r, err := staged.login(shared, user, pass, cfg)
 		if err != nil {
 			return nil, err

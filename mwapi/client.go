@@ -127,6 +127,9 @@ type Client struct {
 	maxResponseBytes int64
 	headerOrigin     string
 
+	loginBootstrap         []*http.Cookie
+	loginBootstrapEndpoint string
+
 	endpoint *url.URL
 	hc       *http.Client
 	ua       string
@@ -199,6 +202,12 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		c.hc.Jar = newManagedJar()
 	}
 
+	for _, cookie := range c.loginBootstrap {
+		if cookie == nil || cookie.Valid() != nil {
+			return nil, fmt.Errorf("invalid MediaWiki login bootstrap cookie")
+		}
+	}
+	c.loginBootstrapEndpoint = u.String()
 	c.activeJar = c.hc.Jar
 	return c, nil
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 func WithHeaders(h http.Header) Option {
@@ -25,6 +26,39 @@ func WithDefaultParams(p url.Values) Option {
 func WithCookiesChange(fn func(http.CookieJar)) Option {
 	return func(c *Client) { c.onCookiesChange = fn }
 }
+
+// WithLoginBootstrapCookies seeds isolated credential logins, including
+// ClientLogin and relogin, at the original Action endpoint. Supply only
+// site-access cookies (for example, a gateway cookie), not account cookies.
+// It does not seed ordinary requests or imported-cookie verification.
+func WithLoginBootstrapCookies(cookies ...*http.Cookie) Option {
+	seeds := make([]*http.Cookie, 0, len(cookies))
+	for _, cookie := range cookies {
+		if cookie == nil {
+			seeds = append(seeds, nil)
+			continue
+		}
+		copy := *cookie
+		seeds = append(seeds, &copy)
+	}
+	return func(c *Client) {
+		c.loginBootstrap = make([]*http.Cookie, len(seeds))
+		now := time.Now()
+		for i, seed := range seeds {
+			if seed == nil {
+				continue
+			}
+			cookie := *seed
+			if cookie.MaxAge > 0 {
+				// Do not restart the configured lifetime on each relogin.
+				cookie.Expires = addCookieAge(now, cookie.MaxAge)
+				cookie.MaxAge = 0
+			}
+			c.loginBootstrap[i] = &cookie
+		}
+	}
+}
+
 func (c *Client) CookieJar() http.CookieJar {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -93,7 +127,12 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 	}
 	// Authenticate on a detached jar. Only commit a confirmed identity together
 	// with its cookies, so other operations retain the complete old session.
-	staged := c.newAuthAttempt(jar)
+	var staged *Client
+	if hasCookies {
+		staged = c.newAuthAttempt(jar)
+	} else {
+		staged = c.newCredentialAttempt()
+	}
 	finish := func(r *LoginResult) (*LoginResult, error) {
 		if opt.AssertUser != "" && r.LgName != opt.AssertUser {
 			return nil, fmt.Errorf("MediaWiki session does not match the expected user")
@@ -146,7 +185,7 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 		if opt.Username == "" || opt.Password == "" {
 			return nil, fmt.Errorf("could not verify MediaWiki cookie session")
 		}
-		staged = c.newAuthAttempt(newManagedJar())
+		staged = c.newCredentialAttempt()
 	}
 	r, err := staged.login(ctx, opt.Username, opt.Password, config)
 	if err != nil {
@@ -214,6 +253,15 @@ func (c *Client) replaceSession(jar http.CookieJar) {
 	}
 }
 
+// newCredentialAttempt starts fresh and never reads the active jar.
+func (c *Client) newCredentialAttempt() *Client {
+	jar := newManagedJar()
+	if c.endpoint.String() == c.loginBootstrapEndpoint {
+		jar.SetCookies(c.endpoint, c.loginBootstrap)
+	}
+	return c.newAuthAttempt(jar)
+}
+
 // newAuthAttempt copies immutable transport settings, not locks, identities,
 // tokens, callbacks, or another account's cookie jar. authMu pins the endpoint.
 func (c *Client) newAuthAttempt(jar http.CookieJar) *Client {
@@ -273,7 +321,7 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	staged := c.newAuthAttempt(newManagedJar())
+	staged := c.newCredentialAttempt()
 	p := make(map[string]any, len(extra)+4)
 	for k, v := range extra {
 		p[k] = v
