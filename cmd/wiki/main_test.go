@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -202,5 +204,38 @@ func TestLoginPasswordNonInteractive(t *testing.T) {
 				t.Error("unexpected non-interactive password behavior")
 			}
 		})
+	}
+}
+
+func TestCLILocalhostUsesLoopback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if host, _, _ := net.SplitHostPort(r.Host); host != "localhost" {
+			t.Errorf("expected localhost Host, got %q", r.Host)
+		}
+		fmt.Fprint(w, `{"query":{}}`)
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Host = net.JoinHostPort("localhost", u.Port())
+	c, err := newClient(u.String(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(context.Background(), url.Values{"action": {"query"}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMalformedProfileEndpointError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile-test.json")
+	if err := os.WriteFile(path, []byte(`{"username":"Alice","cookies":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := loadClient(context.Background(), path)
+	if err == nil || !strings.Contains(err.Error(), "local profile; run wiki login again") {
+		t.Fatalf("expected profile-specific diagnostic, got %v", err)
 	}
 }

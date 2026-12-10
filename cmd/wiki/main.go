@@ -316,14 +316,24 @@ func newClient(endpoint string, authenticated bool) (*mwapi.Client, error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return nil, errors.New("provide an absolute --endpoint HTTP(S) URL without credentials")
 	}
-	if authenticated && u.Scheme != "https" {
-		ip := net.ParseIP(u.Hostname())
-		if ip == nil || !ip.IsLoopback() {
-			return nil, errors.New("authenticated requests require HTTPS (except loopback IPs)")
+	var transport http.RoundTripper
+	if authenticated && u.Scheme == "http" {
+		isLocalhost := strings.EqualFold(u.Hostname(), "localhost")
+		if ip := net.ParseIP(u.Hostname()); !isLocalhost && (ip == nil || !ip.IsLoopback()) {
+			return nil, errors.New("authenticated requests require HTTPS (except localhost and loopback IPs)")
 		}
+		local := http.DefaultTransport.(*http.Transport).Clone()
+		local.Proxy = nil
+		if isLocalhost {
+			// Keep the HTTP Host as localhost, but never resolve it via DNS
+			// or an OS hosts entry when sending credentials over cleartext.
+			local.DialContext = dialLocalhost
+		}
+		transport = local
 	}
 	hc := &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout:   30 * time.Second,
+		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 || req.URL.Scheme != u.Scheme || !strings.EqualFold(req.URL.Host, u.Host) || req.URL.User != nil {
 				return http.ErrUseLastResponse
@@ -332,6 +342,26 @@ func newClient(endpoint string, authenticated bool) (*mwapi.Client, error) {
 		},
 	}
 	return mwapi.NewClient(endpoint, mwapi.WithHTTPClient(hc), mwapi.WithThrowOnApiError(true))
+}
+
+func dialLocalhost(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(host, "localhost") {
+		return nil, errors.New("localhost transport only accepts localhost")
+	}
+	var d net.Dialer
+	conn, ipv4Err := d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	if ipv4Err == nil {
+		return conn, nil
+	}
+	conn, ipv6Err := d.DialContext(ctx, network, net.JoinHostPort("::1", port))
+	if ipv6Err == nil {
+		return conn, nil
+	}
+	return nil, errors.Join(ipv4Err, ipv6Err)
 }
 
 type session struct {
@@ -387,7 +417,7 @@ func loadClient(ctx context.Context, path string) (*mwapi.Client, session, error
 	}
 	c, err := newClient(s.Endpoint, true)
 	if err != nil {
-		return nil, session{}, err
+		return nil, session{}, fmt.Errorf("invalid endpoint in local profile; run wiki login again: %w", err)
 	}
 	_, err = c.LoginWithOptions(ctx, mwapi.LoginOptions{CookiesJSON: s.Cookies, AssertUser: s.Username, SkipVerification: true})
 	return c, s, err

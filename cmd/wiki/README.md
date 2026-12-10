@@ -36,7 +36,9 @@ the profile; a failed verification leaves any existing profile intact.
 Pass CLI options before the API parameters. Repeated keys become MediaWiki pipe-separated values. `api` writes the original JSON to
 stdout when the response is valid JSON. API and transport failures exit nonzero
 and diagnostics go to stderr; HTML error pages are not printed to stdout.
-Requests using a profile go only to the saved origin. Requests are not
+Requests using a profile go only to the saved origin. Authenticated HTTP
+is allowed only for loopback IPs and `localhost`, which is dialed directly
+over loopback without a proxy or DNS lookup. Requests are not
 automatically paginated, and POST does not automatically fetch a CSRF token.
 
 Profiles contain session cookies, not passwords. They are stored in the
