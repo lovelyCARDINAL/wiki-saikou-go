@@ -140,10 +140,13 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil {
+		if err != nil && !errors.Is(err, errInvalidProfile) {
 			return err
 		}
-		logoutErr := c.Logout(ctx)
+		logoutErr := err
+		if logoutErr == nil {
+			logoutErr = c.Logout(ctx)
+		}
 		removeErr := os.Remove(path)
 		if errors.Is(removeErr, os.ErrNotExist) {
 			removeErr = nil
@@ -161,15 +164,15 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err != nil {
 		return err
 	}
-	password, err := loginPassword(in, errOut, os.Getenv("WIKISAIKOU_PASSWORD"), passwordStdin)
-	if err != nil {
-		return err
-	}
 	unlock, err := lockProfile(ctx, path)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	password, err := loginPassword(in, errOut, os.Getenv("WIKISAIKOU_PASSWORD"), passwordStdin)
+	if err != nil {
+		return err
+	}
 	autoRelogin := false
 	result, err := c.LoginWithOptions(ctx, mwapi.LoginOptions{
 		Username: username, Password: password, AutoRelogin: &autoRelogin,
@@ -406,6 +409,8 @@ func lockProfile(ctx context.Context, path string) (func(), error) {
 	return func() { _ = lock.Close() }, nil
 }
 
+var errInvalidProfile = errors.New("invalid local profile")
+
 func loadClient(ctx context.Context, path string) (*mwapi.Client, session, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -413,13 +418,16 @@ func loadClient(ctx context.Context, path string) (*mwapi.Client, session, error
 	}
 	var s session
 	if err := json.Unmarshal(b, &s); err != nil || s.Username == "" || len(s.Cookies) == 0 {
-		return nil, session{}, errors.New("invalid local profile; run wiki login again")
+		return nil, session{}, fmt.Errorf("%w; run wiki login again", errInvalidProfile)
 	}
 	c, err := newClient(s.Endpoint, true)
 	if err != nil {
-		return nil, session{}, fmt.Errorf("invalid endpoint in local profile; run wiki login again: %w", err)
+		return nil, session{}, fmt.Errorf("invalid endpoint in local profile; run wiki login again: %w: %w", errInvalidProfile, err)
 	}
 	_, err = c.LoginWithOptions(ctx, mwapi.LoginOptions{CookiesJSON: s.Cookies, AssertUser: s.Username, SkipVerification: true})
+	if err != nil && ctx.Err() == nil {
+		err = fmt.Errorf("%w; run wiki login again: %w", errInvalidProfile, err)
+	}
 	return c, s, err
 }
 

@@ -239,3 +239,26 @@ func TestMalformedProfileEndpointError(t *testing.T) {
 		t.Fatalf("expected profile-specific diagnostic, got %v", err)
 	}
 }
+
+func TestLogoutRemovesMalformedProfile(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("APPDATA", dir)
+	t.Setenv("HOME", dir)
+	path, err := profilePath("broken")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{invalid json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(context.Background(), []string{"logout", "--profile", "broken"}, strings.NewReader(""), io.Discard, io.Discard); !errors.Is(err, errInvalidProfile) {
+		t.Fatalf("logout should report the malformed profile: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("malformed profile was not removed: %v", err)
+	}
+}
