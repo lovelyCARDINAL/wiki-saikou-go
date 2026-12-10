@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestNodeCookieTemporaryErrorDoesNotDiscardSession(t *testing.T) {
+func TestNodeCookieTemporaryErrorDoesNotReplaceSession(t *testing.T) {
 	var n atomic.Int32
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n.Add(1)
@@ -26,6 +26,10 @@ func TestNodeCookieTemporaryErrorDoesNotDiscardSession(t *testing.T) {
 	defer s.Close()
 	for _, throw := range []bool{false, true} {
 		c := New(s.URL+"/mw", WithThrowOnApiError(throw))
+		if _, err := c.LoginWithOptions(context.Background(), LoginOptions{CookieHeader: "session=previous", SkipVerification: true, AssertUser: "Alice"}); err != nil {
+			t.Fatal(err)
+		}
+		previous := c.CookieJar()
 		_, err := c.LoginWithOptions(context.Background(), LoginOptions{Username: "u", Password: "p", CookieHeader: "session=fixture", Retry: &RetryPolicy{Attempts: 2, ShouldRetry: func(e error, _ int) bool {
 			api, ok := IsMediaWikiApiError(e)
 			return ok && api.Code == "maxlag"
@@ -34,8 +38,8 @@ func TestNodeCookieTemporaryErrorDoesNotDiscardSession(t *testing.T) {
 			t.Fatalf("error = %v", err)
 		}
 		cookies, _ := c.ExportCookies()
-		if !strings.Contains(string(cookies), "fixture") {
-			t.Fatalf("session removed: %s", cookies)
+		if c.CookieJar() != previous || !strings.Contains(string(cookies), "previous") || strings.Contains(string(cookies), "fixture") {
+			t.Fatalf("failed verification changed the active jar: %s", cookies)
 		}
 	}
 	if got := n.Load(); got != 4 {
@@ -266,5 +270,113 @@ func TestNodeActionMultipartAndRESTDecode(t *testing.T) {
 	limited, _ := NewRESTClient(RESTConfig{BaseURL: s.URL + "/rest", MaxResponseBytes: &n})
 	if _, err := limited.Get(ctx, "long", nil); err == nil {
 		t.Fatal("response limit not applied")
+	}
+}
+
+func TestAccountSwitchPublishesCookieAndAssertionTogether(t *testing.T) {
+	for _, outcome := range []string{"success", "failed", "wrong user"} {
+		t.Run(outcome, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			probe := make(chan [2]string, 2)
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.ParseForm()
+				switch {
+				case r.Form.Get("meta") == "tokens":
+					if _, err := r.Cookie("live"); err == nil {
+						t.Error("candidate received the active cookie")
+					}
+					http.SetCookie(w, &http.Cookie{Name: "candidate", Value: "temp", Path: "/"})
+					fmt.Fprint(w, `{"query":{"tokens":{"logintoken":"fixture"}}}`)
+				case r.Form.Get("action") == "login":
+					if _, err := r.Cookie("candidate"); err != nil {
+						t.Error("candidate cookie not retained between login requests")
+					}
+					close(started)
+					<-release
+					http.SetCookie(w, &http.Cookie{Name: "live", Value: "bob", Path: "/"})
+					switch outcome {
+					case "success":
+						fmt.Fprint(w, `{"login":{"result":"Success","lgusername":"Bob"}}`)
+					case "wrong user":
+						fmt.Fprint(w, `{"login":{"result":"Success","lgusername":"Unexpected"}}`)
+					default:
+						fmt.Fprint(w, `{"login":{"result":"Failed","reason":"wrong password"}}`)
+					}
+				default:
+					if _, err := r.Cookie("candidate"); err == nil && r.Form.Get("assertuser") != "Bob" {
+						t.Error("unconfirmed candidate cookie escaped")
+					}
+					cookie, _ := r.Cookie("live")
+					value := ""
+					if cookie != nil {
+						value = cookie.Value
+					}
+					probe <- [2]string{value, r.Form.Get("assertuser")}
+					fmt.Fprint(w, `{}`)
+				}
+			}))
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				s.Close()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			var changes atomic.Int32
+			c := New(s.URL+"/api.php", WithCookiesChange(func(http.CookieJar) { changes.Add(1) }))
+			if _, err := c.LoginWithOptions(ctx, LoginOptions{CookieHeader: "live=alice", SkipVerification: true, AssertUser: "Alice"}); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.LoginWithOptions(ctx, LoginOptions{Username: "Bob", Password: "fixture", AssertUser: "Bob"})
+				done <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("candidate login did not start")
+			}
+			check := func(want [2]string) {
+				t.Helper()
+				if _, err := c.Get(ctx, nil); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case got := <-probe:
+					if got != want {
+						t.Fatalf("cookie/assertion = %q, want %q", got, want)
+					}
+				case <-ctx.Done():
+					t.Fatal("no probe")
+				}
+			}
+			check([2]string{"alice", "Alice"})
+			if changes.Load() != 1 {
+				t.Fatal("candidate cookie published before validation")
+			}
+			close(release)
+			err := <-done
+			if outcome == "success" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				check([2]string{"bob", "Bob"})
+				if changes.Load() != 2 {
+					t.Fatalf("callback count = %d", changes.Load())
+				}
+			} else {
+				if err == nil {
+					t.Fatal("unconfirmed login accepted")
+				}
+				check([2]string{"alice", "Alice"})
+				if changes.Load() != 1 {
+					t.Fatalf("callback count = %d", changes.Load())
+				}
+			}
+		})
 	}
 }

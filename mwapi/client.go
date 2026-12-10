@@ -300,7 +300,7 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 				c.mu.Unlock()
 				return nil, ErrSessionChanged
 			}
-			st := requestState{endpoint: c.endpoint, jar: c.activeJar, session: session}
+			st := requestState{endpoint: c.endpoint, jar: c.activeJar, session: session, version: c.reloginVersion}
 			epoch, version := c.tokenEpoch, c.reloginVersion
 			wire := np
 			hasAssert := explicitAssert
@@ -375,7 +375,7 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 		return nil, ErrSessionChanged
 	}
 	hc := *c.hc
-	hc.Jar = sessionJar{client: c, jar: st.jar, epoch: st.session}
+	hc.Jar = sessionJar{client: c, jar: st.jar, epoch: st.session, version: st.version}
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -389,7 +389,12 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 		return nil, ErrSessionChanged
 	}
 	if c.onCookiesChange != nil && len(res.Header.Values("Set-Cookie")) > 0 {
-		c.onCookiesChange(st.jar)
+		c.mu.Lock()
+		active := c.sessionEpoch == st.session && c.reloginVersion == st.version
+		c.mu.Unlock()
+		if active {
+			c.onCookiesChange(st.jar)
+		}
 	}
 
 	if err := runHooks(res, "after raw response", c.hooks.AfterRawResponse, hooks.AfterRawResponse); err != nil {

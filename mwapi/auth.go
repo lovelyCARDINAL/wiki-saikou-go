@@ -86,7 +86,7 @@ func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, er
 	return c.LoginWithOptions(ctx, LoginOptions{Username: user, Password: pass})
 }
 
-// login runs with authMu held. It only publishes identity on success.
+// login authenticates an isolated candidate; callers publish it separately.
 func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) (*LoginResult, error) {
 	var lastErr error
 	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
@@ -113,11 +113,6 @@ func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) 
 					result = &out.Login
 					switch strings.ToLower(result.Result) {
 					case "success":
-						c.mu.Lock()
-						c.loggedInUser = result.LgName
-						c.tokens = make(map[TokenType]string)
-						c.tokenEpoch++
-						c.mu.Unlock()
 						return result, nil
 					case "needtoken", "wrongtoken":
 						err = &MediaWikiApiError{Code: strings.ToLower(result.Result), Message: result.Reason}
@@ -166,7 +161,7 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 			c.mu.Unlock()
 			return nil, nil
 		}
-		user, pass, expected, cfg := c.loginUser, c.loginPass, c.expectedUser, c.loginConfig
+		user, pass, expected, cfg := c.loginUser, c.loginPass, firstNonEmpty(c.expectedUser, c.loggedInUser), c.loginConfig
 		c.mu.Unlock()
 		if user == "" || pass == "" {
 			return nil, fmt.Errorf("relogin requested but no stored credentials")
@@ -177,17 +172,27 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		}
 		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		r, err := c.login(shared, user, pass, cfg)
+		staged := c.newAuthAttempt(newManagedJar())
+		r, err := staged.login(shared, user, pass, cfg)
 		if err != nil {
 			return nil, err
 		}
+		if err := shared.Err(); err != nil {
+			return nil, err
+		}
 		if expected != "" && r.LgName != expected {
-			c.clearSession()
 			return nil, fmt.Errorf("MediaWiki relogin does not match the expected user")
 		}
 		c.mu.Lock()
+		c.activeJar = staged.activeJar
+		c.loggedInUser = r.LgName
+		c.tokens = make(map[TokenType]string)
+		c.tokenEpoch++
 		c.reloginVersion++
 		c.mu.Unlock()
+		if c.onCookiesChange != nil {
+			c.onCookiesChange(staged.activeJar)
+		}
 		return nil, nil
 	})
 	select {

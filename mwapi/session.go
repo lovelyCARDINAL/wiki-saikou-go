@@ -91,29 +91,20 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 	if opt.AutoRelogin != nil {
 		auto = *opt.AutoRelogin
 	}
+	// Authenticate on a detached jar. Only commit a confirmed identity together
+	// with its cookies, so other operations retain the complete old session.
+	staged := c.newAuthAttempt(jar)
 	finish := func(r *LoginResult) (*LoginResult, error) {
 		if opt.AssertUser != "" && r.LgName != opt.AssertUser {
-			c.clearSession()
 			return nil, fmt.Errorf("MediaWiki session does not match the expected user")
 		}
-		c.mu.Lock()
-		c.assertLoggedIn = auto
-		c.loggedInUser = r.LgName
-		c.expectedUser = opt.AssertUser
-		if !auto {
-			c.loggedInUser = ""
-			c.loginUser = ""
-			c.loginPass = ""
-		} else if opt.Username != "" && opt.Password != "" {
-			c.loginUser = opt.Username
-			c.loginPass = opt.Password
-			c.loginConfig = config
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		c.mu.Unlock()
+		c.publishLogin(staged.activeJar, r.LgName, opt.AssertUser, auto, opt.Username, opt.Password, config)
 		return r, nil
 	}
 	if hasCookies {
-		c.replaceSession(jar)
 		if opt.SkipVerification {
 			return finish(&LoginResult{Result: "Success", LgName: opt.AssertUser})
 		}
@@ -130,7 +121,7 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 		if opt.Retry == nil {
 			verify.Attempts = max(1, c.retryPolicy.Attempts)
 		}
-		resp, err := c.do(ctx, http.MethodGet, map[string]any{"action": "query", "meta": "userinfo"}, doOptions{skipAssert: true, skipRelogin: true, retry: verify, forceAPIErr: true})
+		resp, err := staged.do(ctx, http.MethodGet, map[string]any{"action": "query", "meta": "userinfo"}, doOptions{skipAssert: true, skipRelogin: true, retry: verify, forceAPIErr: true})
 		apiErr, _ := IsMediaWikiApiError(err)
 		if apiErr == nil && resp != nil {
 			apiErr = responseApiError(resp)
@@ -152,15 +143,12 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 				return finish(&LoginResult{Result: "Success", LgName: info.Name, LgUserID: info.ID})
 			}
 		}
-		c.clearSession()
 		if opt.Username == "" || opt.Password == "" {
 			return nil, fmt.Errorf("could not verify MediaWiki cookie session")
 		}
+		staged = c.newAuthAttempt(newManagedJar())
 	}
-	if !hasCookies {
-		c.beginLogin(config.noCache)
-	}
-	r, err := c.login(ctx, opt.Username, opt.Password, config)
+	r, err := staged.login(ctx, opt.Username, opt.Password, config)
 	if err != nil {
 		return r, err
 	}
@@ -180,19 +168,21 @@ type requestState struct {
 	endpoint *url.URL
 	jar      http.CookieJar
 	session  uint64
+	version  uint64
 }
 
 type sessionJar struct {
-	client *Client
-	jar    http.CookieJar
-	epoch  uint64
+	client  *Client
+	jar     http.CookieJar
+	epoch   uint64
+	version uint64
 }
 
 func (j sessionJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
 func (j sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	j.client.mu.Lock()
 	defer j.client.mu.Unlock()
-	if j.client.sessionEpoch == j.epoch {
+	if j.client.sessionEpoch == j.epoch && j.client.reloginVersion == j.version {
 		j.jar.SetCookies(u, cookies)
 	}
 }
@@ -224,13 +214,29 @@ func (c *Client) replaceSession(jar http.CookieJar) {
 	}
 }
 
-func (c *Client) beginLogin(noCache bool) {
+// newAuthAttempt copies immutable transport settings, not locks, identities,
+// tokens, callbacks, or another account's cookie jar. authMu pins the endpoint.
+func (c *Client) newAuthAttempt(jar http.CookieJar) *Client {
+	return &Client{
+		endpoint: c.endpoint, hc: c.hc, activeJar: jar, ua: c.ua,
+		hooks: c.hooks, origin: c.origin, retryPolicy: c.retryPolicy,
+		defaultParams: c.defaultParams, requestHeaders: c.requestHeaders,
+		headerOrigin: c.headerOrigin, throwOnApiError: c.throwOnApiError,
+		nodeForm: c.nodeForm, maxResponseBytes: c.maxResponseBytes,
+		tokenRetry: c.tokenRetry, tokens: make(map[TokenType]string),
+	}
+}
+
+func (c *Client) publishLogin(jar http.CookieJar, name, expected string, auto bool, user, pass string, config loginConfig) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	cachedLogin := c.tokens[TokenLogin]
-	c.resetSessionLocked(c.activeJar)
-	if !noCache && cachedLogin != "" {
-		c.tokens[TokenLogin] = cachedLogin
+	c.resetSessionLocked(jar)
+	c.loggedInUser, c.expectedUser, c.assertLoggedIn = name, expected, auto
+	if auto && user != "" && pass != "" {
+		c.loginUser, c.loginPass, c.loginConfig = user, pass, config
+	}
+	c.mu.Unlock()
+	if c.onCookiesChange != nil {
+		c.onCookiesChange(jar)
 	}
 }
 
@@ -267,13 +273,13 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	c.beginLogin(true)
+	staged := c.newAuthAttempt(newManagedJar())
 	p := make(map[string]any, len(extra)+4)
 	for k, v := range extra {
 		p[k] = v
 	}
 	p["action"], p["username"], p["password"], p["loginreturnurl"] = "clientlogin", user, pass, returnURL
-	resp, err := c.PostWithToken(ctx, TokenLogin, p, &PostWithTokenOptions{TokenName: "logintoken"})
+	resp, err := staged.PostWithToken(ctx, TokenLogin, p, &PostWithTokenOptions{TokenName: "logintoken"})
 	if err != nil {
 		return resp, err
 	}
@@ -286,11 +292,9 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	if out.Login.Status != "PASS" {
 		return resp, fmt.Errorf("MediaWiki clientlogin did not pass: %s", out.Login.Status)
 	}
-	c.InvalidateAllTokens()
-	c.mu.Lock()
-	c.loginUser, c.loginPass, c.expectedUser = "", "", ""
-	c.loggedInUser = out.Login.Username
-	c.assertLoggedIn = true
-	c.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return resp, err
+	}
+	c.publishLogin(staged.activeJar, out.Login.Username, "", true, "", "", loginConfig{})
 	return resp, nil
 }
