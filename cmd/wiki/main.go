@@ -21,6 +21,7 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/moegirlwiki/wiki-saikou-go/mwapi"
+	"golang.org/x/term"
 )
 
 const usage = `Usage: wiki <command> [options]
@@ -29,7 +30,8 @@ const usage = `Usage: wiki <command> [options]
   api    [--profile NAME | --endpoint URL] [--method GET|POST] key=value ...
   logout [--profile NAME]
 
-Without --password-stdin, login reads WIKISAIKOU_PASSWORD.
+Login reads WIKISAIKOU_PASSWORD or prompts on a terminal without echo.
+Use --password-stdin to read from a pipe or file, not a terminal.
 The default profile is "default". api --endpoint makes an anonymous request.
 `
 
@@ -57,7 +59,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	case "login":
 		fs.StringVar(&endpoint, "endpoint", "", "absolute Action API URL")
 		fs.StringVar(&username, "username", "", "MediaWiki bot username")
-		fs.BoolVar(&passwordStdin, "password-stdin", false, "read one password line from stdin")
+		fs.BoolVar(&passwordStdin, "password-stdin", false, "read one password line from a pipe or file")
 	case "api":
 		fs.StringVar(&endpoint, "endpoint", "", "absolute Action API URL for anonymous use")
 		fs.StringVar(&method, "method", "GET", "HTTP method (GET or POST)")
@@ -159,42 +161,113 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err != nil {
 		return err
 	}
-	password := os.Getenv("WIKISAIKOU_PASSWORD")
-	if passwordStdin {
-		line, readErr := bufio.NewReader(io.LimitReader(in, 65537)).ReadString('\n')
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
-		}
-		if len(line) > 65536 {
-			return errors.New("password input exceeds 64 KiB")
-		}
-		password = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	}
-	if password == "" {
-		return errors.New("set WIKISAIKOU_PASSWORD or pass --password-stdin")
+	password, err := loginPassword(in, errOut, os.Getenv("WIKISAIKOU_PASSWORD"), passwordStdin)
+	if err != nil {
+		return err
 	}
 	unlock, err := lockProfile(ctx, path)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	result, err := c.Login(ctx, username, password)
+	autoRelogin := false
+	result, err := c.LoginWithOptions(ctx, mwapi.LoginOptions{
+		Username: username, Password: password, AutoRelogin: &autoRelogin,
+	})
 	if err != nil {
+		return err
+	}
+	if result.LgName == "" {
+		return errors.New("login did not return a username")
+	}
+	if err := verifyLogin(ctx, c, result.LgName); err != nil {
 		return err
 	}
 	jar, err := c.ExportCookies()
 	if err != nil {
 		return err
 	}
-	// Do not replace a saved profile if the response did not create a session.
-	if result.LgName == "" || string(jar) == "[]" {
-		return errors.New("login did not return a username and session cookies")
+	if string(jar) == "[]" {
+		return errors.New("login did not return session cookies")
 	}
 	if err := saveProfile(path, session{Endpoint: endpoint, Username: result.LgName, Cookies: jar}); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(errOut, "Logged in as %s\n", result.LgName)
 	return err
+}
+
+func loginPassword(in io.Reader, errOut io.Writer, envPassword string, fromStdin bool) (string, error) {
+	file, isFile := in.(*os.File)
+	tty := isFile && term.IsTerminal(int(file.Fd()))
+	var password string
+	switch {
+	case fromStdin:
+		if tty {
+			return "", errors.New("--password-stdin expects a pipe or file; omit it for hidden terminal input")
+		}
+		line, err := bufio.NewReader(io.LimitReader(in, 65537)).ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if len(line) > 65536 {
+			return "", errors.New("password input exceeds 64 KiB")
+		}
+		password = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+	case envPassword != "":
+		password = envPassword
+	case tty:
+		fd := int(file.Fd())
+		state, err := term.MakeRaw(fd)
+		if err != nil {
+			return "", err
+		}
+		// Raw mode lets ReadPassword handle Ctrl+C itself, so the deferred
+		// restore runs even when the user cancels at the prompt.
+		defer term.Restore(fd, state)
+		t := term.NewTerminal(struct {
+			io.Reader
+			io.Writer
+		}{in, errOut}, "")
+		password, err = t.ReadPassword("Password: ")
+		if errors.Is(err, io.EOF) {
+			fmt.Fprint(errOut, "\r\n")
+			return "", errors.New("password entry canceled")
+		}
+		if err != nil {
+			return "", err
+		}
+	default:
+		return "", errors.New("set WIKISAIKOU_PASSWORD or pass --password-stdin")
+	}
+	if password == "" {
+		return "", errors.New("password cannot be empty")
+	}
+	return password, nil
+}
+
+func verifyLogin(ctx context.Context, c *mwapi.Client, username string) error {
+	resp, err := c.Get(ctx, url.Values{
+		"action": {"query"}, "meta": {"userinfo"}, "assertuser": {username},
+	})
+	if err != nil {
+		return fmt.Errorf("verify login session: %w", err)
+	}
+	var result struct {
+		Query struct {
+			User struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			} `json:"userinfo"`
+		} `json:"query"`
+	}
+	if err := resp.Into(&result); err != nil {
+		return fmt.Errorf("verify login session: %w", err)
+	}
+	if result.Query.User.ID <= 0 || result.Query.User.Name != username {
+		return errors.New("login cookies do not authenticate the reported username")
+	}
+	return nil
 }
 
 func request(ctx context.Context, c *mwapi.Client, method string, params url.Values) (*mwapi.Response, error) {

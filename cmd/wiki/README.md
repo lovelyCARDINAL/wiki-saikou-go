@@ -18,7 +18,7 @@ is published in a module revision, it can also be installed via
 wiki api --endpoint https://www.mediawiki.org/w/api.php \
   action=query meta=siteinfo
 
-# Supply WIKISAIKOU_PASSWORD via a secret store, or use --password-stdin.
+# Enter the password at the hidden prompt, or use WIKISAIKOU_PASSWORD.
 wiki login --profile example --endpoint https://example.org/w/api.php \
   --username 'Example@cli'
 
@@ -26,6 +26,12 @@ wiki api --profile example action=query meta=userinfo
 wiki api --profile example --method POST action=query meta=userinfo
 wiki logout --profile example
 ```
+
+Interactive login prompts without echo when no password is supplied. Use
+`--password-stdin` with a pipe or redirected file, or supply
+`WIKISAIKOU_PASSWORD` from a secret store for automation. No prompt is shown
+without a terminal. Login verifies the authenticated user before writing
+the profile; a failed verification leaves any existing profile intact.
 
 Pass CLI options before the API parameters. Repeated keys become MediaWiki pipe-separated values. `api` writes the original JSON to
 stdout when the response is valid JSON. API and transport failures exit nonzero

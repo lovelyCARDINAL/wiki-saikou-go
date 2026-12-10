@@ -29,13 +29,25 @@ func TestCLISession(t *testing.T) {
 		}
 		switch {
 		case r.Form.Get("type") == "login":
+			http.SetCookie(w, &http.Cookie{Name: "bootstrap", Value: "only", Path: "/"})
 			fmt.Fprint(w, `{"query":{"tokens":{"logintoken":"a"}}}`)
 		case r.Form.Get("action") == "login":
+			if r.Form.Get("lgname") == "Bob@cli" {
+				fmt.Fprint(w, `{"login":{"result":"Success","lgusername":"Bob"}}`)
+				return
+			}
 			if r.Form.Get("lgname") != "Alice@cli" || r.Form.Get("lgpassword") != "example-secret" {
 				t.Error("unexpected credentials")
 			}
 			http.SetCookie(w, &http.Cookie{Name: "session", Value: "alice", Path: "/"})
 			fmt.Fprint(w, `{"login":{"result":"Success","lgusername":"Alice"}}`)
+		case r.Method == http.MethodGet && r.Form.Get("meta") == "userinfo":
+			c, err := r.Cookie("session")
+			if err != nil || c.Value != "alice" || r.Form.Get("assertuser") != "Alice" {
+				fmt.Fprint(w, `{"error":{"code":"assertuserfailed","info":"no session"}}`)
+				return
+			}
+			fmt.Fprint(w, `{"query":{"userinfo":{"id":1,"name":"Alice"}}}`)
 		case r.Form.Get("type") == "csrf":
 			fmt.Fprint(w, `{"query":{"tokens":{"csrftoken":"b"}}}`)
 		case r.Form.Get("action") == "logout":
@@ -86,6 +98,13 @@ func TestCLISession(t *testing.T) {
 	data, err := os.ReadFile(p)
 	if err != nil || bytes.Contains(data, []byte("example-secret")) {
 		t.Fatal("password was saved, or profile could not be read")
+	}
+	if err := run(ctx, []string{"login", "--endpoint", srv.URL, "--username", "Bob@cli", "--profile", "example"}, in, &out, &stderr); err == nil {
+		t.Fatal("token-phase cookie alone must not verify a login")
+	}
+	after, err := os.ReadFile(p)
+	if err != nil || !bytes.Equal(data, after) {
+		t.Fatal("unverified login overwrote the existing profile")
 	}
 	if runtime.GOOS != "windows" {
 		st, err := os.Stat(p)
@@ -165,4 +184,23 @@ func TestProfileLockSerializesMutations(t *testing.T) {
 		t.Fatal(err)
 	}
 	other()
+}
+
+func TestLoginPasswordNonInteractive(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, env, want string
+		stdin                  bool
+	}{
+		{"environment", "not read", "env-secret", "env-secret", false},
+		{"pipe overrides environment", "pipe-secret\r\n", "env-secret", "pipe-secret", true},
+		{"empty without terminal", "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			password, err := loginPassword(strings.NewReader(tc.input), &stderr, tc.env, tc.stdin)
+			if (err == nil) != (tc.want != "") || password != tc.want || stderr.Len() != 0 {
+				t.Error("unexpected non-interactive password behavior")
+			}
+		})
+	}
 }
