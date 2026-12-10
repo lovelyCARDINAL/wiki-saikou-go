@@ -15,7 +15,9 @@ import (
 func TestFetchTokensWarmsCache(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
+		if requests.Add(1) == 1 && r.URL.Query().Get("type") != "csrf|patrol" {
+			t.Errorf("batch types = %q", r.URL.Query().Get("type"))
+		}
 		fmt.Fprint(w, `{"query":{"tokens":{"csrftoken":"cached","patroltoken":"patrol"}}}`)
 	}))
 	defer server.Close()
@@ -27,8 +29,8 @@ func TestFetchTokensWarmsCache(t *testing.T) {
 	if token, err := c.GetToken(ctx, TokenCSRF); err != nil || token != "cached" || requests.Load() != 1 {
 		t.Fatalf("token=%q requests=%d err=%v", token, requests.Load(), err)
 	}
-	if _, err := c.GetFreshToken(ctx, TokenCSRF); err != nil || requests.Load() != 2 {
-		t.Fatalf("refresh requests=%d err=%v", requests.Load(), err)
+	if token, err := c.GetFreshToken(ctx, TokenCSRF); err != nil || token != "cached" || requests.Load() != 2 {
+		t.Fatalf("refresh token=%q requests=%d err=%v", token, requests.Load(), err)
 	}
 }
 

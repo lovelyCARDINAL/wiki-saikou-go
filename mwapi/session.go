@@ -21,8 +21,10 @@ func WithDefaultParams(p url.Values) Option {
 	}
 }
 
-// WithCookiesChange observes server cookie updates. The caller is responsible
-// for persisting credentials securely and making the callback concurrency-safe.
+// WithCookiesChange observes server cookie updates and committed session changes.
+// A logout reports the final cleared jar, not intermediate authentication cookies.
+// Callbacks run serially without the authentication gate held. A newer jar may
+// replace a pending notification. The caller must persist credentials securely.
 func WithCookiesChange(fn func(http.CookieJar)) Option {
 	return func(c *Client) { c.onCookiesChange = fn }
 }
@@ -108,8 +110,11 @@ type LoginOptions struct {
 }
 
 func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*LoginResult, error) {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
+	if err := c.beginAuth(ctx); err != nil {
+		return nil, err
+	}
+	var notify http.CookieJar
+	defer func() { c.endAuth(notify) }()
 	if (opt.Username == "") != (opt.Password == "") {
 		return nil, fmt.Errorf("both MediaWiki credentials must be supplied")
 	}
@@ -141,6 +146,7 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 			return nil, err
 		}
 		c.publishLogin(staged.activeJar, r.LgName, opt.AssertUser, auto, opt.Username, opt.Password, config)
+		notify = staged.activeJar
 		return r, nil
 	}
 	if hasCookies {
@@ -215,24 +221,95 @@ type sessionJar struct {
 	jar     http.CookieJar
 	epoch   uint64
 	version uint64
+	changed bool
 }
 
-func (j sessionJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
-func (j sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+func (j *sessionJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
+func (j *sessionJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	j.client.mu.Lock()
 	defer j.client.mu.Unlock()
 	if j.client.sessionEpoch == j.epoch && j.client.reloginVersion == j.version {
 		j.jar.SetCookies(u, cookies)
+		j.changed = j.changed || len(cookies) != 0
 	}
 }
 
-func (c *Client) sessionIs(epoch uint64) bool {
+func (c *Client) requestSessionError(st requestState) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sessionEpoch == epoch
+	if c.sessionEpoch != st.session {
+		return ErrSessionChanged
+	}
+	if c.reloginVersion != st.version {
+		return errSessionReplaced
+	}
+	return nil
 }
 
-func (c *Client) clearSession() { c.replaceSession(newManagedJar()) }
+func (c *Client) notifyCookies(st requestState) {
+	if c.onCookiesChange == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.sessionEpoch != st.session || c.reloginVersion != st.version {
+		c.mu.Unlock()
+		return
+	}
+	c.cookiePending = &st
+	if c.cookieNotifying {
+		c.mu.Unlock()
+		return
+	}
+	c.cookieNotifying = true
+	completed := false
+	defer func() {
+		if !completed {
+			c.mu.Lock()
+			c.cookieNotifying = false
+			c.mu.Unlock()
+		}
+	}()
+	for {
+		next := c.cookiePending
+		c.cookiePending = nil
+		if next == nil {
+			completed = true
+			c.cookieNotifying = false
+			c.mu.Unlock()
+			return
+		}
+		if c.sessionEpoch != next.session || c.reloginVersion != next.version {
+			continue
+		}
+		c.mu.Unlock()
+		c.onCookiesChange(next.jar)
+		c.mu.Lock()
+	}
+}
+
+func (c *Client) beginAuth(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case c.authGate <- struct{}{}:
+		// Cancellation and acquiring the gate may become ready together.
+		if err := ctx.Err(); err != nil {
+			<-c.authGate
+			return err
+		}
+		return nil
+	}
+}
+
+func (c *Client) endAuth(notify http.CookieJar) {
+	c.mu.Lock()
+	st := requestState{jar: notify, session: c.sessionEpoch, version: c.reloginVersion}
+	c.mu.Unlock()
+	<-c.authGate
+	if notify != nil {
+		c.notifyCookies(st)
+	}
+}
 
 func (c *Client) resetSessionLocked(jar http.CookieJar) {
 	c.loggedInUser, c.loginUser, c.loginPass = "", "", ""
@@ -242,15 +319,6 @@ func (c *Client) resetSessionLocked(jar http.CookieJar) {
 	c.tokens = make(map[TokenType]string)
 	c.tokenEpoch++
 	c.activeJar = jar
-}
-
-func (c *Client) replaceSession(jar http.CookieJar) {
-	c.mu.Lock()
-	c.resetSessionLocked(jar)
-	c.mu.Unlock()
-	if c.onCookiesChange != nil {
-		c.onCookiesChange(jar)
-	}
 }
 
 // newCredentialAttempt starts fresh and never reads the active jar.
@@ -263,7 +331,7 @@ func (c *Client) newCredentialAttempt() *Client {
 }
 
 // newAuthAttempt copies immutable transport settings, not locks, identities,
-// tokens, callbacks, or another account's cookie jar. authMu pins the endpoint.
+// tokens, callbacks, or another account's cookie jar. the auth gate pins the endpoint.
 func (c *Client) newAuthAttempt(jar http.CookieJar) *Client {
 	return &Client{
 		endpoint: c.endpoint, hc: c.hc, activeJar: jar, ua: c.ua,
@@ -283,9 +351,6 @@ func (c *Client) publishLogin(jar http.CookieJar, name, expected string, auto bo
 		c.loginUser, c.loginPass, c.loginConfig = user, pass, config
 	}
 	c.mu.Unlock()
-	if c.onCookiesChange != nil {
-		c.onCookiesChange(jar)
-	}
 }
 
 // SetBaseURL switches Action endpoints and discards the prior site session.
@@ -295,8 +360,11 @@ func (c *Client) SetBaseURL(endpoint string) error {
 	if err != nil {
 		return err
 	}
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
+	if err := c.beginAuth(context.Background()); err != nil {
+		return err
+	}
+	var notify http.CookieJar
+	defer func() { c.endAuth(notify) }()
 	c.mu.Lock()
 	if c.endpoint.String() == u.String() {
 		c.mu.Unlock()
@@ -306,9 +374,7 @@ func (c *Client) SetBaseURL(endpoint string) error {
 	jar := newManagedJar()
 	c.resetSessionLocked(jar)
 	c.mu.Unlock()
-	if c.onCookiesChange != nil {
-		c.onCookiesChange(jar)
-	}
+	notify = jar
 	return nil
 }
 
@@ -319,8 +385,11 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("invalid clientlogin return URL")
 	}
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
+	if err := c.beginAuth(ctx); err != nil {
+		return nil, err
+	}
+	var notify http.CookieJar
+	defer func() { c.endAuth(notify) }()
 	staged := c.newCredentialAttempt()
 	p := make(map[string]any, len(extra)+4)
 	for k, v := range extra {
@@ -330,6 +399,9 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	resp, err := staged.PostWithToken(ctx, TokenLogin, p, &PostWithTokenOptions{TokenName: "logintoken"})
 	if err != nil {
 		return resp, err
+	}
+	if e := responseApiError(resp); e != nil {
+		return resp, e
 	}
 	var out struct {
 		Login struct{ Status, Username string } `json:"clientlogin"`
@@ -343,6 +415,7 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	if err := ctx.Err(); err != nil {
 		return resp, err
 	}
-	c.publishLogin(staged.activeJar, out.Login.Username, "", true, "", "", loginConfig{})
+	c.publishLogin(staged.activeJar, out.Login.Username, "", c.keepLogin, "", "", loginConfig{})
+	notify = staged.activeJar
 	return resp, nil
 }

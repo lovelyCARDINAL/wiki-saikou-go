@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -16,10 +15,12 @@ import (
 type PostWithTokenOptions struct {
 	Hooks     Hooks
 	TokenName string
-	Retry     int
-	NoCache   bool
-	Policy    *RetryPolicy
-	Headers   http.Header
+	// Retry limits token attempts, including the initial attempt. Policy
+	// controls ordinary retries independently.
+	Retry   int
+	NoCache bool
+	Policy  *RetryPolicy
+	Headers http.Header
 }
 
 func (c *Client) InvalidateToken(tokenType TokenType) {
@@ -33,6 +34,10 @@ func (c *Client) invalidateTokenLocked(t TokenType) {
 		c.tokenRevision = make(map[TokenType]uint64)
 	}
 	c.tokenRevision[t]++
+	if c.tokenInvalidation == nil {
+		c.tokenInvalidation = make(map[TokenType]uint64)
+	}
+	c.tokenInvalidation[t]++
 	delete(c.tokens, t)
 }
 
@@ -72,12 +77,12 @@ func (c *Client) getTokenInSession(ctx context.Context, t TokenType, force, skip
 		c.mu.Unlock()
 		return tok, nil
 	}
-	epoch, revision := c.tokenEpoch, c.tokenRevision[t]
+	epoch, revision, invalidation := c.tokenEpoch, c.tokenRevision[t], c.tokenInvalidation[t]
 	c.mu.Unlock()
 
 	key := fmt.Sprintf("token:%s:%d:%d", t, epoch, revision)
 	if force {
-		key = fmt.Sprintf("refresh:%s:%d", t, epoch)
+		key = fmt.Sprintf("refresh:%s:%d:%d", t, epoch, invalidation)
 	}
 	if skipAssert {
 		key += ":noassert"
@@ -89,7 +94,15 @@ func (c *Client) getTokenInSession(ctx context.Context, t TokenType, force, skip
 			return "", fmt.Errorf("MediaWiki session changed while fetching token")
 		}
 		if force {
-			c.invalidateTokenLocked(t)
+			if c.tokenInvalidation[t] != invalidation {
+				c.mu.Unlock()
+				return "", fmt.Errorf("MediaWiki token was invalidated before refresh")
+			}
+			if c.tokenRevision == nil {
+				c.tokenRevision = make(map[TokenType]uint64)
+			}
+			c.tokenRevision[t]++
+			delete(c.tokens, t)
 			revision = c.tokenRevision[t]
 		} else if tok := c.tokens[t]; tok != "" {
 			c.mu.Unlock()
@@ -97,13 +110,7 @@ func (c *Client) getTokenInSession(ctx context.Context, t TokenType, force, skip
 		}
 		c.mu.Unlock()
 
-		// Waiters cancel independently. The shared HTTP operation is bounded by
-		// the configured client timeout, with a fallback for custom clients.
-		timeout := c.hc.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		shared, cancel := sharedRequestContext(ctx, c.hc.Timeout)
 		defer cancel()
 		resp, err := c.do(shared, http.MethodPost, map[string]any{"action": "query", "meta": "tokens", "type": string(t)}, doOptions{session: &session, skipAssert: skipAssert, skipRelogin: skipAssert})
 		if err != nil {
@@ -151,28 +158,22 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 	session := c.sessionEpoch
 	c.mu.Unlock()
 	tokenName := "token"
-	retry := c.tokenRetry
+	tokenAttempts := c.tokenRetry
 	noCache := false
 	policy := c.retryPolicy
 	var headers http.Header
 	var hooks Hooks
-	if policy.Attempts > 0 {
-		retry = policy.Attempts
-	}
 	if opt != nil {
 		headers = opt.Headers
 		hooks = opt.Hooks
 		if opt.Policy != nil {
 			policy = *opt.Policy
-			if policy.Attempts > 0 {
-				retry = policy.Attempts
-			}
 		}
 		if opt.TokenName != "" {
 			tokenName = opt.TokenName
 		}
 		if opt.Retry > 0 {
-			retry = opt.Retry
+			tokenAttempts = opt.Retry
 		}
 		if opt.NoCache {
 			noCache = true
@@ -189,9 +190,9 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 			return nil, err
 		}
 	}
-	var lastErr error
+	budget := tokenRetryBudget{tokenAttempts: tokenAttempts, policy: policy}
 	var resp *Response
-	for attempt := 0; attempt < retry; attempt++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return resp, err
 		}
@@ -220,7 +221,6 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 		if errors.Is(err, ErrSessionChanged) {
 			return resp, err
 		}
-		lastErr = err
 		tokenErr, isAPI := IsMediaWikiApiError(err)
 		isBadToken := isAPI && tokenErr.hasCode(isTokenErrorCode)
 		if isBadToken {
@@ -230,20 +230,42 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 			}
 			c.mu.Unlock()
 		}
-		if !isBadToken && (policy.ShouldRetry == nil || !policy.ShouldRetry(err, attempt)) {
+		next, retry := budget.next(err, isBadToken)
+		if !retry {
+			if isBadToken {
+				return resp, fmt.Errorf("token retry exhausted: %w", err)
+			}
 			return resp, err
 		}
-		if attempt+1 < retry {
-			if err := waitRetry(ctx, policy, err, attempt); err != nil {
-				return resp, err
-			}
+		if err := waitRetry(ctx, policy, err, next); err != nil {
+			return resp, err
 		}
 	}
+}
 
-	if lastErr == nil {
-		lastErr = fmt.Errorf("token retry exhausted")
+// The initial request is shared; token recovery and regular retry can each
+// spend their own bounded number of additional attempts across the operation.
+type tokenRetryBudget struct {
+	tokenAttempts                int
+	policy                       RetryPolicy
+	tokenRetries, regularRetries int
+}
+
+func (b *tokenRetryBudget) next(err error, badToken bool) (int, bool) {
+	if badToken {
+		n := b.tokenRetries
+		if n+1 >= b.tokenAttempts {
+			return n, false
+		}
+		b.tokenRetries++
+		return n, true
 	}
-	return resp, fmt.Errorf("token retry exhausted: %w", lastErr)
+	n := b.regularRetries
+	if n+1 >= b.policy.Attempts || b.policy.ShouldRetry == nil || !b.policy.ShouldRetry(err, n) {
+		return n, false
+	}
+	b.regularRetries++
+	return n, true
 }
 
 func responseErrorCode(resp *Response) string {
@@ -299,10 +321,11 @@ func (c *Client) FetchTokens(ctx context.Context, types ...TokenType) (map[Token
 		revisions[t] = c.tokenRevision[t]
 	}
 	c.mu.Unlock()
-	params := url.Values{"action": {"query"}, "meta": {"tokens"}}
+	values := make([]string, 0, len(types))
 	for _, t := range types {
-		params.Add("type", string(t))
+		values = append(values, string(t))
 	}
+	params := url.Values{"action": {"query"}, "meta": {"tokens"}, "type": {strings.Join(values, "|")}}
 	resp, err := c.Get(ctx, params)
 	if err != nil {
 		return nil, err

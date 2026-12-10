@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 )
 
 type LoginResult struct {
@@ -53,14 +52,8 @@ type loginConfig struct {
 
 func (c *Client) resolveLoginConfig(opt LoginOptions) loginConfig {
 	retry := c.retryPolicy
-	if retry.Attempts < 1 {
-		retry.Attempts = c.tokenRetry
-	}
 	if opt.Retry != nil {
 		retry = *opt.Retry
-		if retry.Attempts < 1 {
-			retry.Attempts = c.tokenRetry
-		}
 	}
 	cfg := loginConfig{retry: retry, noCache: true, reloginAttempts: c.reloginRetry}
 	if opt.NoCache != nil {
@@ -88,8 +81,8 @@ func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, er
 
 // login authenticates an isolated candidate; callers publish it separately.
 func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) (*LoginResult, error) {
-	var lastErr error
-	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
+	budget := tokenRetryBudget{tokenAttempts: c.tokenRetry, policy: cfg.retry}
+	for {
 		tok, err := c.getToken(ctx, TokenLogin, cfg.noCache)
 		var result *LoginResult
 		if err == nil {
@@ -122,22 +115,22 @@ func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) 
 				}
 			}
 		}
-		lastErr = err
 		apiErr, isAPI := IsMediaWikiApiError(err)
 		bad := isAPI && apiErr.hasCode(isTokenErrorCode)
 		if bad {
 			c.InvalidateToken(TokenLogin)
 		}
-		if !bad && (cfg.retry.ShouldRetry == nil || !cfg.retry.ShouldRetry(err, attempt)) {
+		next, retry := budget.next(err, bad)
+		if !retry {
+			if bad {
+				return nil, fmt.Errorf("login retry exhausted: %w", err)
+			}
 			return result, err
 		}
-		if attempt+1 < cfg.retry.Attempts {
-			if err := waitRetry(ctx, cfg.retry, err, attempt); err != nil {
-				return nil, err
-			}
+		if err := waitRetry(ctx, cfg.retry, err, next); err != nil {
+			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("login retry exhausted: %w", lastErr)
 }
 
 func (c *Client) Relogin(ctx context.Context) error {
@@ -150,8 +143,13 @@ func (c *Client) Relogin(ctx context.Context) error {
 func (c *Client) recoverSession(ctx context.Context, session, version uint64) error {
 	key := fmt.Sprintf("relogin:%d:%d", session, version)
 	pending := c.tokenSF().DoChan(key, func() (any, error) {
-		c.authMu.Lock()
-		defer c.authMu.Unlock()
+		shared, cancel := sharedRequestContext(ctx, c.hc.Timeout)
+		defer cancel()
+		if err := c.beginAuth(shared); err != nil {
+			return nil, err
+		}
+		var notify http.CookieJar
+		defer func() { c.endAuth(notify) }()
 		c.mu.Lock()
 		if c.sessionEpoch != session {
 			c.mu.Unlock()
@@ -166,12 +164,6 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		if user == "" || pass == "" {
 			return nil, fmt.Errorf("relogin requested but no stored credentials")
 		}
-		timeout := c.hc.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		defer cancel()
 		staged := c.newCredentialAttempt()
 		r, err := staged.login(shared, user, pass, cfg)
 		if err != nil {
@@ -190,9 +182,7 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		c.tokenEpoch++
 		c.reloginVersion++
 		c.mu.Unlock()
-		if c.onCookiesChange != nil {
-			c.onCookiesChange(staged.activeJar)
-		}
+		notify = staged.activeJar
 		return nil, nil
 	})
 	select {
@@ -207,10 +197,25 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 }
 
 func (c *Client) Logout(ctx context.Context) error {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
-	defer c.clearSession()
-	resp, err := c.postWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil, true)
+	if err := c.beginAuth(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		jar := newManagedJar()
+		c.mu.Lock()
+		c.resetSessionLocked(jar)
+		c.mu.Unlock()
+		c.endAuth(jar)
+	}()
+	// Logout uses the current cookies and any cached CSRF token, but only the
+	// final cleared session is reported to cookie callbacks.
+	c.mu.Lock()
+	staged := c.newAuthAttempt(c.activeJar)
+	if token := c.tokens[TokenCSRF]; token != "" {
+		staged.tokens[TokenCSRF] = token
+	}
+	c.mu.Unlock()
+	resp, err := staged.postWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil, true)
 	if err != nil {
 		return err
 	}

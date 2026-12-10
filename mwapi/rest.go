@@ -95,14 +95,14 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 	var missing string
 	path = placeholder.ReplaceAllStringFunc(path, func(match string) string {
 		key := match[1 : len(match)-1]
-		if value, ok := opt.PathParams[key]; ok {
+		if value, ok := opt.PathParams[key]; ok && value != "." && value != ".." {
 			return encodeURIComponent(value)
 		}
 		missing = key
 		return ""
 	})
 	if missing != "" {
-		return nil, fmt.Errorf("missing REST path parameter %q", missing)
+		return nil, fmt.Errorf("missing or invalid REST path parameter %q", missing)
 	}
 	if strings.HasPrefix(path, "//") {
 		return nil, fmt.Errorf("protocol-relative REST URL is not supported")
@@ -112,6 +112,9 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 		return nil, fmt.Errorf("invalid REST request URL")
 	}
 	target := c.endpoint.ResolveReference(ref)
+	if !c.inScope(target) {
+		return nil, fmt.Errorf("REST request leaves the configured endpoint")
+	}
 	q := target.Query()
 	for k, v := range opt.Query {
 		q[k] = append([]string(nil), v...)
@@ -161,16 +164,11 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 		if err := runHooks(req, "before request", c.hooks.BeforeRequest, opt.Hooks.BeforeRequest); err != nil {
 			return nil, err
 		}
-		// Site-level credentials must not leak to a different origin, including when a hook changes the URL.
-		if req.URL == nil {
-			return nil, fmt.Errorf("REST request hook removed the URL")
+		if !requestInScope(req, c.inScope) {
+			return nil, fmt.Errorf("REST request hook changed the endpoint scope")
 		}
-		if req.URL.Scheme != c.endpoint.Scheme || req.URL.Host != c.endpoint.Host {
-			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
-				req.Header.Del(key)
-			}
-		}
-		raw, err := c.hc.Do(req)
+		hc := scopedHTTPClient(c.hc, c.inScope)
+		raw, err := hc.Do(req)
 		if err != nil {
 			return nil, err
 		}
@@ -208,6 +206,18 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 		return res, decodeErr
 	})
 }
+func (c *RESTClient) inScope(u *url.URL) bool {
+	if !sameOrigin(u, c.endpoint) || !strings.HasPrefix(u.EscapedPath(), c.endpoint.EscapedPath()) {
+		return false
+	}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." || strings.ContainsRune(segment, '\\') {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeREST(r *Response, mode RESTResponseType) error {
 	if mode == RESTAuto {
 		media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
