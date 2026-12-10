@@ -381,6 +381,12 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	if err := runHooks(req, "before request", c.hooks.BeforeRequest, hooks.BeforeRequest); err != nil {
 		return nil, err
 	}
+	// Action requests can carry a token or login credentials in the body as
+	// well as headers. A hook may customize the request, not switch its origin.
+	if req.URL == nil || req.URL.User != nil || req.URL.Scheme != st.endpoint.Scheme ||
+		!strings.EqualFold(req.URL.Host, st.endpoint.Host) {
+		return nil, fmt.Errorf("Action request hook changed or removed the request origin")
+	}
 	if !c.sessionIs(st.session) {
 		return nil, ErrSessionChanged
 	}

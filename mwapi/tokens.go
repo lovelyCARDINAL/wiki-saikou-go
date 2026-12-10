@@ -16,10 +16,14 @@ import (
 type PostWithTokenOptions struct {
 	Hooks     Hooks
 	TokenName string
-	Retry     int
-	NoCache   bool
-	Policy    *RetryPolicy
-	Headers   http.Header
+	// Retry limits token attempts, including the initial attempt.
+	// Policy controls ordinary retries independently.
+	// Retry limits token attempts, including the initial attempt. Policy
+	// controls ordinary retries independently.
+	Retry   int
+	NoCache bool
+	Policy  *RetryPolicy
+	Headers http.Header
 }
 
 func (c *Client) InvalidateToken(tokenType TokenType) {
@@ -151,28 +155,22 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 	session := c.sessionEpoch
 	c.mu.Unlock()
 	tokenName := "token"
-	retry := c.tokenRetry
+	tokenAttempts := c.tokenRetry
 	noCache := false
 	policy := c.retryPolicy
 	var headers http.Header
 	var hooks Hooks
-	if policy.Attempts > 0 {
-		retry = policy.Attempts
-	}
 	if opt != nil {
 		headers = opt.Headers
 		hooks = opt.Hooks
 		if opt.Policy != nil {
 			policy = *opt.Policy
-			if policy.Attempts > 0 {
-				retry = policy.Attempts
-			}
 		}
 		if opt.TokenName != "" {
 			tokenName = opt.TokenName
 		}
 		if opt.Retry > 0 {
-			retry = opt.Retry
+			tokenAttempts = opt.Retry
 		}
 		if opt.NoCache {
 			noCache = true
@@ -189,9 +187,9 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 			return nil, err
 		}
 	}
-	var lastErr error
+	budget := tokenRetryBudget{tokenAttempts: tokenAttempts, policy: policy}
 	var resp *Response
-	for attempt := 0; attempt < retry; attempt++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return resp, err
 		}
@@ -220,7 +218,6 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 		if errors.Is(err, ErrSessionChanged) {
 			return resp, err
 		}
-		lastErr = err
 		tokenErr, isAPI := IsMediaWikiApiError(err)
 		isBadToken := isAPI && tokenErr.hasCode(isTokenErrorCode)
 		if isBadToken {
@@ -230,20 +227,42 @@ func (c *Client) postWithToken(ctx context.Context, tokenType TokenType, p any, 
 			}
 			c.mu.Unlock()
 		}
-		if !isBadToken && (policy.ShouldRetry == nil || !policy.ShouldRetry(err, attempt)) {
+		next, retry := budget.next(err, isBadToken)
+		if !retry {
+			if isBadToken {
+				return resp, fmt.Errorf("token retry exhausted: %w", err)
+			}
 			return resp, err
 		}
-		if attempt+1 < retry {
-			if err := waitRetry(ctx, policy, err, attempt); err != nil {
-				return resp, err
-			}
+		if err := waitRetry(ctx, policy, err, next); err != nil {
+			return resp, err
 		}
 	}
+}
 
-	if lastErr == nil {
-		lastErr = fmt.Errorf("token retry exhausted")
+// The initial request is shared; token recovery and regular retry can each
+// spend their own bounded number of additional attempts across the operation.
+type tokenRetryBudget struct {
+	tokenAttempts                int
+	policy                       RetryPolicy
+	tokenRetries, regularRetries int
+}
+
+func (b *tokenRetryBudget) next(err error, badToken bool) (int, bool) {
+	if badToken {
+		n := b.tokenRetries
+		if n+1 >= b.tokenAttempts {
+			return n, false
+		}
+		b.tokenRetries++
+		return n, true
 	}
-	return resp, fmt.Errorf("token retry exhausted: %w", lastErr)
+	n := b.regularRetries
+	if n+1 >= b.policy.Attempts || b.policy.ShouldRetry == nil || !b.policy.ShouldRetry(err, n) {
+		return n, false
+	}
+	b.regularRetries++
+	return n, true
 }
 
 func responseErrorCode(resp *Response) string {

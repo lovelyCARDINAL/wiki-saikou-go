@@ -360,7 +360,7 @@ func (c *Client) ClientLogin(ctx context.Context, user, pass, returnURL string, 
 	if err := ctx.Err(); err != nil {
 		return resp, err
 	}
-	c.publishLogin(staged.activeJar, out.Login.Username, "", true, "", "", loginConfig{})
+	c.publishLogin(staged.activeJar, out.Login.Username, "", c.keepLogin, "", "", loginConfig{})
 	notify = staged.activeJar
 	return resp, nil
 }

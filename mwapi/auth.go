@@ -53,14 +53,8 @@ type loginConfig struct {
 
 func (c *Client) resolveLoginConfig(opt LoginOptions) loginConfig {
 	retry := c.retryPolicy
-	if retry.Attempts < 1 {
-		retry.Attempts = c.tokenRetry
-	}
 	if opt.Retry != nil {
 		retry = *opt.Retry
-		if retry.Attempts < 1 {
-			retry.Attempts = c.tokenRetry
-		}
 	}
 	cfg := loginConfig{retry: retry, noCache: true, reloginAttempts: c.reloginRetry}
 	if opt.NoCache != nil {
@@ -88,8 +82,8 @@ func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, er
 
 // login authenticates an isolated candidate; callers publish it separately.
 func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) (*LoginResult, error) {
-	var lastErr error
-	for attempt := 0; attempt < cfg.retry.Attempts; attempt++ {
+	budget := tokenRetryBudget{tokenAttempts: c.tokenRetry, policy: cfg.retry}
+	for {
 		tok, err := c.getToken(ctx, TokenLogin, cfg.noCache)
 		var result *LoginResult
 		if err == nil {
@@ -122,22 +116,22 @@ func (c *Client) login(ctx context.Context, user, pass string, cfg loginConfig) 
 				}
 			}
 		}
-		lastErr = err
 		apiErr, isAPI := IsMediaWikiApiError(err)
 		bad := isAPI && apiErr.hasCode(isTokenErrorCode)
 		if bad {
 			c.InvalidateToken(TokenLogin)
 		}
-		if !bad && (cfg.retry.ShouldRetry == nil || !cfg.retry.ShouldRetry(err, attempt)) {
+		next, retry := budget.next(err, bad)
+		if !retry {
+			if bad {
+				return nil, fmt.Errorf("login retry exhausted: %w", err)
+			}
 			return result, err
 		}
-		if attempt+1 < cfg.retry.Attempts {
-			if err := waitRetry(ctx, cfg.retry, err, attempt); err != nil {
-				return nil, err
-			}
+		if err := waitRetry(ctx, cfg.retry, err, next); err != nil {
+			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("login retry exhausted: %w", lastErr)
 }
 
 func (c *Client) Relogin(ctx context.Context) error {
