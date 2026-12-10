@@ -48,12 +48,22 @@ are returned as Go errors only when the option is on, except recovery and login
 paths which must interpret the Action API response. REST does not apply Action API
 error-envelope rules. Use `Into` for JSON and `Text` / `Bytes` for other bodies.
 
-Cookie input accepts Go cookie records, the JSON produced by `ExportCookies`, or
-a raw Cookie header. Export contains cookies applicable to the configured Action
-endpoint, not the browser or Node cookie jar's full per-domain storage. The
-caller must store exported session credentials securely. For custom lifetimes
-or persistence beyond one endpoint, provide a custom HTTP client or cookie jar.
+Cookie input accepts a Fexios 6 `CookieJar.toJSON()` array, older Go cookie JSON,
+Go cookie records, or a raw Cookie header. The default jar exports Fexios JSON
+from `ExportCookies`, preserving domains, paths, host-only flags, expiry,
+Secure, HttpOnly and SameSite metadata. Expired entries are not revived. Go
+does not enforce browser SameSite rules. A caller-provided `http.CookieJar`
+only exposes cookies for the endpoint, not its complete storage; that custom
+jar's exports cannot recover metadata the interface does not expose. Store all
+exports securely as session credentials.
 
-The Fexios request context, hooks, browser auto-discovery and JavaScript-specific
-configuration are not included. Use a Go HTTP transport or its middleware for
-custom request hooks.
+Configure native Go hooks with `WithHooks` (Action API) or `RESTConfig.Hooks`,
+or use `Hooks` in the applicable request options. Each attempt calls the
+client hooks first, then the per-request hooks for each stage:
+`BeforeRequest` (prepared HTTP request), `AfterRawResponse` (before body
+decoding), and `AfterResponse` (before status/envelope classification).
+A hook can mutate the input or return an error to stop that attempt. Use a
+client-level hook if it should also see internal token and authentication
+requests. Go contexts, HTTP middleware and transports cover Go-native
+initialization and wire-level behavior; Fexios' JavaScript object and runtime
+hook registry are not copied.
