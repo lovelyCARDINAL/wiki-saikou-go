@@ -19,6 +19,8 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+var errSessionReplaced = fmt.Errorf("%w: credentials refreshed", ErrSessionChanged)
+
 type Option func(*Client)
 
 func WithUserAgent(ua string) Option {
@@ -108,24 +110,27 @@ func WithNodeFormEncoding() Option {
 }
 
 type Client struct {
-	hooks            Hooks
-	activeJar        http.CookieJar
-	expectedUser     string
-	tokenEpoch       uint64
-	tokenRevision    map[TokenType]uint64
-	origin           string
-	retryPolicy      RetryPolicy
-	defaultParams    url.Values
-	requestHeaders   http.Header
-	onCookiesChange  func(http.CookieJar)
-	assertLoggedIn   bool
-	authGate         chan struct{}
-	sessionEpoch     uint64
-	reloginVersion   uint64
-	loginConfig      loginConfig
-	nodeForm         bool
-	maxResponseBytes int64
-	headerOrigin     string
+	hooks             Hooks
+	activeJar         http.CookieJar
+	expectedUser      string
+	tokenEpoch        uint64
+	tokenRevision     map[TokenType]uint64
+	tokenInvalidation map[TokenType]uint64
+	cookiePending     *requestState
+	cookieNotifying   bool
+	origin            string
+	retryPolicy       RetryPolicy
+	defaultParams     url.Values
+	requestHeaders    http.Header
+	onCookiesChange   func(http.CookieJar)
+	assertLoggedIn    bool
+	authGate          chan struct{}
+	sessionEpoch      uint64
+	reloginVersion    uint64
+	loginConfig       loginConfig
+	nodeForm          bool
+	maxResponseBytes  int64
+	headerOrigin      string
 
 	loginBootstrap         []*http.Cookie
 	loginBootstrapEndpoint string
@@ -337,8 +342,11 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 			}
 			assertionFailed := hasAssert && apiErr != nil && apiErr.hasCode(isAssertUserFailedCode)
 
+			if errors.Is(err, errSessionReplaced) && method == http.MethodGet && attempt < maxRelogin {
+				break
+			}
 			if errors.Is(err, ErrSessionChanged) {
-				return resp, err
+				return nil, err
 			}
 			if assertionFailed {
 				if attempt == maxRelogin || maxRelogin == 0 {
@@ -372,7 +380,7 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	for i, h := range []http.Header{c.requestHeaders, headers} {
 		for k, values := range h {
 			key := http.CanonicalHeaderKey(k)
-			if i == 0 && crossSite && (key == "Authorization" || key == "Cookie" || key == "Proxy-Authorization") {
+			if i == 0 && crossSite {
 				continue
 			}
 			req.Header[key] = append([]string(nil), values...)
@@ -383,34 +391,32 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	}
 	// Action requests can carry a token or login credentials in the body as
 	// well as headers. A hook may customize the request, not switch its origin.
-	if req.URL == nil || req.URL.User != nil || req.URL.Scheme != st.endpoint.Scheme ||
-		!strings.EqualFold(req.URL.Host, st.endpoint.Host) {
+	allowed := func(u *url.URL) bool { return sameOrigin(u, st.endpoint) }
+	if !requestInScope(req, allowed) {
 		return nil, fmt.Errorf("Action request hook changed or removed the request origin")
 	}
-	if !c.sessionIs(st.session) {
-		return nil, ErrSessionChanged
+	if err := c.requestSessionError(st); err != nil {
+		return nil, err
 	}
-	hc := *c.hc
-	hc.Jar = sessionJar{client: c, jar: st.jar, epoch: st.session, version: st.version}
+	hc := scopedHTTPClient(c.hc, allowed)
+	jar := &sessionJar{client: c, jar: st.jar, epoch: st.session, version: st.version}
+	hc.Jar = jar
 	res, err := hc.Do(req)
+	if err == nil {
+		defer func() {
+			if res.Body != nil {
+				res.Body.Close()
+			}
+		}()
+	}
+	if jar.changed {
+		c.notifyCookies(st)
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if res.Body != nil {
-			res.Body.Close()
-		}
-	}()
-	if !c.sessionIs(st.session) {
-		return nil, ErrSessionChanged
-	}
-	if c.onCookiesChange != nil && len(res.Header.Values("Set-Cookie")) > 0 {
-		c.mu.Lock()
-		active := c.sessionEpoch == st.session && c.reloginVersion == st.version
-		c.mu.Unlock()
-		if active {
-			c.onCookiesChange(st.jar)
-		}
+	if err := c.requestSessionError(st); err != nil {
+		return nil, err
 	}
 
 	if err := runHooks(res, "after raw response", c.hooks.AfterRawResponse, hooks.AfterRawResponse); err != nil {
@@ -423,8 +429,8 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 	if err != nil {
 		return nil, fmt.Errorf("read MediaWiki Action response: %w", err)
 	}
-	if !c.sessionIs(st.session) {
-		return nil, ErrSessionChanged
+	if err := c.requestSessionError(st); err != nil {
+		return nil, err
 	}
 
 	resp := &Response{
@@ -435,18 +441,24 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 
 	// Best-effort parse the minimal envelope fields.
 	decodeErr := decodeEnvelope(body, &resp.Envelope)
-	if err := runHooks(resp, "after response", c.hooks.AfterResponse, hooks.AfterResponse); err != nil {
-		return resp, err
+	hookErr := runHooks(resp, "after response", c.hooks.AfterResponse, hooks.AfterResponse)
+	if err := c.requestSessionError(st); err != nil {
+		return nil, err
 	}
-
+	if hookErr != nil {
+		return resp, hookErr
+	}
+	var apiErr error
 	if c.throwOnApiError {
-		if apiErr := responseApiError(resp); apiErr != nil {
-			return resp, apiErr
+		if e := responseApiError(resp); e != nil {
+			apiErr = e
 		}
 	}
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return resp, &HTTPError{StatusCode: resp.StatusCode, Header: resp.Header, Cause: decodeErr}
+		return resp, &HTTPError{StatusCode: resp.StatusCode, Header: resp.Header, Cause: errors.Join(decodeErr, apiErr)}
+	}
+	if apiErr != nil {
+		return resp, apiErr
 	}
 	if decodeErr != nil {
 		return resp, fmt.Errorf("decode MediaWiki Action response: %w", decodeErr)

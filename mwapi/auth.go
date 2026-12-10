@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 )
 
 type LoginResult struct {
@@ -144,11 +143,7 @@ func (c *Client) Relogin(ctx context.Context) error {
 func (c *Client) recoverSession(ctx context.Context, session, version uint64) error {
 	key := fmt.Sprintf("relogin:%d:%d", session, version)
 	pending := c.tokenSF().DoChan(key, func() (any, error) {
-		timeout := c.hc.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		shared, cancel := sharedRequestContext(ctx, c.hc.Timeout)
 		defer cancel()
 		if err := c.beginAuth(shared); err != nil {
 			return nil, err

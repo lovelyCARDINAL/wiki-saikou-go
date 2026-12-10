@@ -110,13 +110,22 @@ func CreateRetryDelay(opt BackoffOptions) func(error, int) time.Duration {
 		}
 		d := math.Min(float64(opt.MaxDelay), math.Ldexp(float64(opt.BaseDelay), max(0, count)))
 		if opt.Jitter > 0 && !math.IsInf(opt.Jitter, 0) {
-			d *= 1 + rand.Float64()*opt.Jitter
+			d = math.Min(float64(opt.MaxDelay), d*(1+rand.Float64()*opt.Jitter))
 		}
 		if d >= float64(math.MaxInt64) {
 			return time.Duration(math.MaxInt64)
 		}
 		return time.Duration(d)
 	}
+}
+
+// Shared work has its own timeout; canceling one caller only stops its wait.
+func sharedRequestContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx = context.WithoutCancel(ctx)
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return context.WithCancel(ctx)
 }
 
 func waitRetry(ctx context.Context, p RetryPolicy, err error, count int) error {
