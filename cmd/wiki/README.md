@@ -28,12 +28,15 @@ wiki logout --profile example
 ```
 
 Pass CLI options before the API parameters. Repeated keys become MediaWiki pipe-separated values. `api` writes the original JSON to
-stdout; API and transport failures exit nonzero and diagnostics go to stderr.
+stdout when the response is valid JSON. API and transport failures exit nonzero
+and diagnostics go to stderr; HTML error pages are not printed to stdout.
 Requests using a profile go only to the saved origin. Requests are not
 automatically paginated, and POST does not automatically fetch a CSRF token.
 
 Profiles contain session cookies, not passwords. They are stored in the
 current user's config directory; on Unix, newly created profile files have
 mode 0600. Treat those files as credentials. A named profile with expired
-cookies must be logged in again. If a server logout fails, the CLI still
-removes the local session and reports the server error.
+cookies must be logged in again. Cookie changes are saved after each request.
+Commands using the same profile run one at a time (up to a minute waiting for
+the profile lock); separate profiles can run in parallel. If a server logout
+fails, the CLI still removes the local session and reports the server error.

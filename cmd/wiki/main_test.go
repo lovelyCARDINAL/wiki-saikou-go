@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCLISession(t *testing.T) {
@@ -42,6 +45,19 @@ func TestCLISession(t *testing.T) {
 			fmt.Fprint(w, `{"logout":""}`)
 		case r.Form.Get("action") == "error":
 			fmt.Fprint(w, `{"error":{"code":"test-error","info":"Message"}}`)
+		case r.Form.Get("action") == "gateway":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, "<html>bad gateway</html>")
+		case r.Form.Get("action") == "rotate":
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "rotated", Path: "/"})
+			fmt.Fprint(w, `{"query":{}}`)
+		case r.Form.Get("action") == "check":
+			c, err := r.Cookie("session")
+			if err != nil || c.Value != "rotated" || r.Form.Get("assertuser") != "Alice" {
+				t.Error("updated cookie and saved identity did not survive another command")
+			}
+			fmt.Fprint(w, `{"query":{}}`)
 		default:
 			c, err := r.Cookie("session")
 			if err != nil || c.Value != "alice" || r.Form.Get("assertuser") != "Alice" {
@@ -87,6 +103,16 @@ func TestCLISession(t *testing.T) {
 	if err := run(ctx, []string{"api", "--endpoint", srv.URL, "action=error"}, in, &out, &stderr); err == nil || !strings.Contains(out.String(), "test-error") {
 		t.Fatal("API errors should preserve JSON and return an error")
 	}
+	out.Reset()
+	if err := run(ctx, []string{"api", "--endpoint", srv.URL, "action=gateway"}, in, &out, &stderr); err == nil || out.Len() != 0 {
+		t.Fatal("non-JSON HTTP errors must not write to stdout")
+	}
+	for _, action := range []string{"rotate", "check"} {
+		if err := run(ctx, []string{"api", "--profile", "example", "action=" + action}, in, &out, &stderr); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if err := run(ctx, []string{"logout", "--profile", "example"}, in, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
@@ -114,4 +140,29 @@ func TestCLIRejectsUnsafeSessionTargets(t *testing.T) {
 	if err := run(context.Background(), []string{"api", "--endpoint", srv.URL, "action=query"}, strings.NewReader(""), io.Discard, io.Discard); err == nil {
 		t.Fatal("cross-origin redirect should return an error")
 	}
+}
+
+func TestProfileLockSerializesMutations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile-example.json")
+	unlock, err := lockProfile(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	other, err := lockProfile(ctx, path)
+	if other != nil {
+		other()
+	}
+	unlock()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("same profile should remain locked until released: %v", err)
+	}
+
+	other, err = lockProfile(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other()
 }

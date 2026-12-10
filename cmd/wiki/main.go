@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/moegirlwiki/wiki-saikou-go/mwapi"
 )
 
@@ -94,27 +96,22 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if endpoint != "" && *profile != "" {
 			return errors.New("--endpoint (anonymous) and --profile cannot be used together")
 		}
-		var c *mwapi.Client
+		var resp *mwapi.Response
 		var err error
 		if endpoint != "" {
-			c, err = newClient(endpoint, false)
-		} else {
-			var path string
-			path, err = profilePath(*profile)
-			if err == nil {
-				c, err = loadClient(ctx, path)
+			c, openErr := newClient(endpoint, false)
+			if openErr != nil {
+				return openErr
 			}
-		}
-		if err != nil {
-			return err
-		}
-		var resp *mwapi.Response
-		if method == "POST" {
-			resp, err = c.Post(ctx, params)
+			resp, err = request(ctx, c, method, params)
 		} else {
-			resp, err = c.Get(ctx, params)
+			path, pathErr := profilePath(*profile)
+			if pathErr != nil {
+				return pathErr
+			}
+			resp, err = requestProfile(ctx, path, method, params)
 		}
-		if resp != nil && len(resp.Raw) > 0 {
+		if resp != nil && json.Valid(resp.Raw) {
 			if _, writeErr := out.Write(resp.Raw); writeErr != nil {
 				return writeErr
 			}
@@ -124,10 +121,6 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 				}
 			}
 		}
-		if _, isAPI := mwapi.IsMediaWikiApiError(err); isAPI && resp != nil {
-			// The original MediaWiki diagnostic is already on stdout.
-			return errors.New("MediaWiki API returned an error")
-		}
 		return err
 	}
 
@@ -136,7 +129,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return err
 	}
 	if command == "logout" {
-		c, err := loadClient(ctx, path)
+		unlock, err := lockProfile(ctx, path)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		c, _, err := loadClient(ctx, path)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -175,6 +173,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if password == "" {
 		return errors.New("set WIKISAIKOU_PASSWORD or pass --password-stdin")
 	}
+	unlock, err := lockProfile(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	result, err := c.Login(ctx, username, password)
 	if err != nil {
 		return err
@@ -192,6 +195,47 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	_, err = fmt.Fprintf(errOut, "Logged in as %s\n", result.LgName)
 	return err
+}
+
+func request(ctx context.Context, c *mwapi.Client, method string, params url.Values) (*mwapi.Response, error) {
+	var resp *mwapi.Response
+	var err error
+	if method == "POST" {
+		resp, err = c.Post(ctx, params)
+	} else {
+		resp, err = c.Get(ctx, params)
+	}
+	if _, isAPI := mwapi.IsMediaWikiApiError(err); isAPI && resp != nil && json.Valid(resp.Raw) {
+		// The original MediaWiki diagnostic is written to stdout by the caller.
+		err = errors.New("MediaWiki API returned an error")
+	}
+	return resp, err
+}
+
+func requestProfile(ctx context.Context, path, method string, params url.Values) (*mwapi.Response, error) {
+	unlock, err := lockProfile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	c, s, err := loadClient(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	before, err := c.ExportCookies()
+	if err != nil {
+		return nil, err
+	}
+	resp, reqErr := request(ctx, c, method, params)
+	after, err := c.ExportCookies()
+	if err == nil && !bytes.Equal(before, after) {
+		s.Cookies = after
+		err = saveProfile(path, s)
+	}
+	if err != nil {
+		return resp, errors.Join(reqErr, fmt.Errorf("save updated session: %w", err))
+	}
+	return resp, reqErr
 }
 
 func newClient(endpoint string, authenticated bool) (*mwapi.Client, error) {
@@ -239,21 +283,41 @@ func profilePath(name string) (string, error) {
 	return filepath.Join(dir, "wiki-saikou", "profile-"+name+".json"), nil
 }
 
-func loadClient(ctx context.Context, path string) (*mwapi.Client, error) {
+// Use a separate, persistent lock file: replacing or removing the profile
+// must not let another process take a lock on a different inode.
+func lockProfile(ctx context.Context, path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	lock := flock.New(path+".lock", flock.SetPermissions(0600))
+	wait, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	ok, err := lock.TryLockContext(wait, 100*time.Millisecond)
+	if err != nil || !ok {
+		_ = lock.Close()
+		if err == nil {
+			err = errors.New("profile is busy")
+		}
+		return nil, fmt.Errorf("lock local profile: %w", err)
+	}
+	return func() { _ = lock.Close() }, nil
+}
+
+func loadClient(ctx context.Context, path string) (*mwapi.Client, session, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("read local profile (run wiki login first): %w", err)
+		return nil, session{}, fmt.Errorf("read local profile (run wiki login first): %w", err)
 	}
 	var s session
 	if err := json.Unmarshal(b, &s); err != nil || s.Username == "" || len(s.Cookies) == 0 {
-		return nil, errors.New("invalid local profile; run wiki login again")
+		return nil, session{}, errors.New("invalid local profile; run wiki login again")
 	}
 	c, err := newClient(s.Endpoint, true)
 	if err != nil {
-		return nil, err
+		return nil, session{}, err
 	}
 	_, err = c.LoginWithOptions(ctx, mwapi.LoginOptions{CookiesJSON: s.Cookies, AssertUser: s.Username, SkipVerification: true})
-	return c, err
+	return c, s, err
 }
 
 func saveProfile(path string, s session) error {
