@@ -119,7 +119,7 @@ type Client struct {
 	requestHeaders   http.Header
 	onCookiesChange  func(http.CookieJar)
 	assertLoggedIn   bool
-	authMu           sync.Mutex
+	authGate         chan struct{}
 	sessionEpoch     uint64
 	reloginVersion   uint64
 	loginConfig      loginConfig
@@ -178,6 +178,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 
 	c := &Client{
 		endpoint:         u,
+		authGate:         make(chan struct{}, 1),
 		headerOrigin:     u.Scheme + "://" + u.Host,
 		maxResponseBytes: 32 << 20,
 		hc:               hc,

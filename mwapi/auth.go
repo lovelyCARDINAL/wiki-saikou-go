@@ -150,8 +150,17 @@ func (c *Client) Relogin(ctx context.Context) error {
 func (c *Client) recoverSession(ctx context.Context, session, version uint64) error {
 	key := fmt.Sprintf("relogin:%d:%d", session, version)
 	pending := c.tokenSF().DoChan(key, func() (any, error) {
-		c.authMu.Lock()
-		defer c.authMu.Unlock()
+		timeout := c.hc.Timeout
+		if timeout <= 0 {
+			timeout = 30 * time.Second
+		}
+		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		defer cancel()
+		if err := c.beginAuth(shared); err != nil {
+			return nil, err
+		}
+		var notify http.CookieJar
+		defer func() { c.endAuth(notify) }()
 		c.mu.Lock()
 		if c.sessionEpoch != session {
 			c.mu.Unlock()
@@ -166,12 +175,6 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		if user == "" || pass == "" {
 			return nil, fmt.Errorf("relogin requested but no stored credentials")
 		}
-		timeout := c.hc.Timeout
-		if timeout <= 0 {
-			timeout = 30 * time.Second
-		}
-		shared, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-		defer cancel()
 		staged := c.newCredentialAttempt()
 		r, err := staged.login(shared, user, pass, cfg)
 		if err != nil {
@@ -190,9 +193,7 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 		c.tokenEpoch++
 		c.reloginVersion++
 		c.mu.Unlock()
-		if c.onCookiesChange != nil {
-			c.onCookiesChange(staged.activeJar)
-		}
+		notify = staged.activeJar
 		return nil, nil
 	})
 	select {
@@ -207,10 +208,25 @@ func (c *Client) recoverSession(ctx context.Context, session, version uint64) er
 }
 
 func (c *Client) Logout(ctx context.Context) error {
-	c.authMu.Lock()
-	defer c.authMu.Unlock()
-	defer c.clearSession()
-	resp, err := c.postWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil, true)
+	if err := c.beginAuth(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		jar := newManagedJar()
+		c.mu.Lock()
+		c.resetSessionLocked(jar)
+		c.mu.Unlock()
+		c.endAuth(jar)
+	}()
+	// Logout uses the current cookies and any cached CSRF token, but only the
+	// final cleared session is reported to cookie callbacks.
+	c.mu.Lock()
+	staged := c.newAuthAttempt(c.activeJar)
+	if token := c.tokens[TokenCSRF]; token != "" {
+		staged.tokens[TokenCSRF] = token
+	}
+	c.mu.Unlock()
+	resp, err := staged.postWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil, true)
 	if err != nil {
 		return err
 	}
