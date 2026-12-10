@@ -213,7 +213,7 @@ func TestCookieFallbackClearsWrongUser(t *testing.T) {
 		t.Fatalf("query err=%v", err)
 	}
 	data, err := c.ExportCookies()
-	if err != nil || !strings.Contains(string(data), `"Value":"new"`) {
+	if err != nil || !strings.Contains(string(data), `"value":"new"`) {
 		t.Fatalf("export=%s err=%v", data, err)
 	}
 }

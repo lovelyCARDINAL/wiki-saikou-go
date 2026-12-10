@@ -12,6 +12,7 @@ import (
 )
 
 type PostWithTokenOptions struct {
+	Hooks     Hooks
 	TokenName string
 	Retry     int
 	NoCache   bool
@@ -95,11 +96,13 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, 
 	noCache := false
 	policy := c.retryPolicy
 	var headers http.Header
+	var hooks Hooks
 	if policy.Attempts > 0 {
 		retry = policy.Attempts
 	}
 	if opt != nil {
 		headers = opt.Headers
+		hooks = opt.Hooks
 		if opt.Policy != nil {
 			policy = *opt.Policy
 			if policy.Attempts > 0 {
@@ -157,7 +160,7 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p any, 
 			}
 			p2[tokenName] = tok
 			// The outer token loop owns retry accounting.
-			resp, err = c.do(ctx, http.MethodPost, p2, doOptions{headers: headers})
+			resp, err = c.do(ctx, http.MethodPost, p2, doOptions{headers: headers, hooks: hooks})
 			if err == nil {
 				if code := responseErrorCode(resp); isTokenErrorCode(code) {
 					err = responseApiError(resp)

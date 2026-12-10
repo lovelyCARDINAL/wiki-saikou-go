@@ -15,6 +15,7 @@ import (
 
 // RESTClient is a standalone client for MediaWiki's rest.php endpoint.
 type RESTClient struct {
+	hooks     Hooks
 	endpoint  *url.URL
 	hc        *http.Client
 	headers   http.Header
@@ -22,6 +23,7 @@ type RESTClient struct {
 	userAgent string
 }
 type RESTConfig struct {
+	Hooks      Hooks
 	BaseURL    string
 	HTTPClient *http.Client
 	Headers    http.Header
@@ -29,6 +31,7 @@ type RESTConfig struct {
 	UserAgent  string
 }
 type RESTRequestOptions struct {
+	Hooks      Hooks
 	PathParams map[string]string
 	Query      url.Values
 	Headers    http.Header
@@ -56,7 +59,7 @@ func NewRESTClient(cfg RESTConfig) (*RESTClient, error) {
 	if ua == "" {
 		ua = "mwapi-go/0.1"
 	}
-	return &RESTClient{u, hc, cfg.Headers.Clone(), cfg.Retry, ua}, nil
+	return &RESTClient{hooks: cfg.Hooks, endpoint: u, hc: hc, headers: cfg.Headers.Clone(), retry: cfg.Retry, userAgent: ua}, nil
 }
 
 var placeholder = regexp.MustCompile(`\{([^{}]+)\}`)
@@ -131,8 +134,14 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 				req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), v...)
 			}
 		}
-		// Site-level credentials must not leak to a different origin.
-		if target.Scheme != c.endpoint.Scheme || target.Host != c.endpoint.Host {
+		if err := runHooks(req, "before request", c.hooks.BeforeRequest, opt.Hooks.BeforeRequest); err != nil {
+			return nil, err
+		}
+		// Site-level credentials must not leak to a different origin, including when a hook changes the URL.
+		if req.URL == nil {
+			return nil, fmt.Errorf("REST request hook removed the URL")
+		}
+		if req.URL.Scheme != c.endpoint.Scheme || req.URL.Host != c.endpoint.Host {
 			for _, key := range []string{"Authorization", "Cookie", "Proxy-Authorization"} {
 				req.Header.Del(key)
 			}
@@ -141,7 +150,17 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 		if err != nil {
 			return nil, err
 		}
-		defer raw.Body.Close()
+		defer func() {
+			if raw.Body != nil {
+				raw.Body.Close()
+			}
+		}()
+		if err := runHooks(raw, "after raw response", c.hooks.AfterRawResponse, opt.Hooks.AfterRawResponse); err != nil {
+			return nil, err
+		}
+		if raw.Body == nil {
+			raw.Body = http.NoBody
+		}
 		const maxBody = 32 << 20
 		payload, err := io.ReadAll(io.LimitReader(raw.Body, maxBody+1))
 		if err != nil {
@@ -151,7 +170,10 @@ func (c *RESTClient) Request(ctx context.Context, method, path string, body any,
 			return nil, fmt.Errorf("MediaWiki REST response exceeds %d bytes", maxBody)
 		}
 		res := &Response{StatusCode: raw.StatusCode, Header: raw.Header.Clone(), Raw: payload}
-		if raw.StatusCode < 200 || raw.StatusCode >= 300 {
+		if err := runHooks(res, "after response", c.hooks.AfterResponse, opt.Hooks.AfterResponse); err != nil {
+			return res, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
 			return res, &HTTPError{StatusCode: res.StatusCode, Header: res.Header}
 		}
 		return res, nil

@@ -10,7 +10,6 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/http/cookiejar"
 	"net/textproto"
 	"net/url"
 	"strings"
@@ -95,6 +94,7 @@ func WithRetryPolicy(policy RetryPolicy) Option {
 }
 
 type Client struct {
+	hooks           Hooks
 	jarMu           sync.RWMutex
 	activeJar       http.CookieJar
 	expectedUser    string
@@ -145,7 +145,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("invalid endpoint path (expect .../api.php): %q", u.Path)
 	}
 
-	jar, _ := cookiejar.New(nil)
+	jar := newManagedJar()
 	hc := &http.Client{
 		Jar:     jar,
 		Timeout: 30 * time.Second,
@@ -172,8 +172,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		c.hc = hc
 	}
 	if c.hc.Jar == nil {
-		jar2, _ := cookiejar.New(nil)
-		c.hc.Jar = jar2
+		c.hc.Jar = newManagedJar()
 	}
 
 	c.activeJar = c.hc.Jar
@@ -189,6 +188,7 @@ func (c *Client) Post(ctx context.Context, p any) (*Response, error) {
 }
 
 type RequestOptions struct {
+	Hooks   Hooks
 	Retry   *RetryPolicy
 	Headers http.Header
 }
@@ -203,16 +203,19 @@ func (c *Client) PostWithOptions(ctx context.Context, p any, opt *RequestOptions
 func (c *Client) request(ctx context.Context, method string, p any, opt *RequestOptions) (*Response, error) {
 	policy := c.retryPolicy
 	var header http.Header
+	var hooks Hooks
 	if opt != nil {
 		if opt.Retry != nil {
 			policy = *opt.Retry
 		}
 		header = opt.Headers
+		hooks = opt.Hooks
 	}
-	return c.do(ctx, method, p, doOptions{headers: header, retry: policy})
+	return c.do(ctx, method, p, doOptions{headers: header, retry: policy, hooks: hooks})
 }
 
 type doOptions struct {
+	hooks   Hooks
 	retry   RetryPolicy
 	headers http.Header
 
@@ -273,7 +276,7 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 		}
 	}
 	for attempt := 0; attempt <= maxRelogin; attempt++ {
-		resp, err := executeRetry(ctx, opt.retry, func() (*Response, error) { return c.doOnce(ctx, method, np, opt.headers) })
+		resp, err := executeRetry(ctx, opt.retry, func() (*Response, error) { return c.doOnce(ctx, method, np, opt.headers, opt.hooks) })
 		if err == nil {
 			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt < maxRelogin {
 				lastErr = &MediaWikiApiError{
@@ -315,7 +318,7 @@ func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*
 	return nil, lastErr
 }
 
-func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header) (*Response, error) {
+func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams, headers http.Header, hooks Hooks) (*Response, error) {
 	req, err := c.buildRequest(ctx, method, np.replay())
 	if err != nil {
 		return nil, err
@@ -326,17 +329,30 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 			req.Header[http.CanonicalHeaderKey(k)] = append([]string(nil), values...)
 		}
 	}
+	if err := runHooks(req, "before request", c.hooks.BeforeRequest, hooks.BeforeRequest); err != nil {
+		return nil, err
+	}
 	hc := *c.hc
 	hc.Jar = c.CookieJar()
 	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
+	defer func() {
+		if res.Body != nil {
+			res.Body.Close()
+		}
+	}()
 	if c.onCookiesChange != nil && len(res.Header.Values("Set-Cookie")) > 0 {
 		c.onCookiesChange(hc.Jar)
 	}
 
+	if err := runHooks(res, "after raw response", c.hooks.AfterRawResponse, hooks.AfterRawResponse); err != nil {
+		return nil, err
+	}
+	if res.Body == nil {
+		res.Body = http.NoBody
+	}
 	const maxBody = 32 << 20 // 32MiB
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
 	if err != nil {
@@ -354,6 +370,9 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 
 	// Best-effort parse the minimal envelope fields.
 	decodeErr := json.Unmarshal(body, &resp.Envelope)
+	if err := runHooks(resp, "after response", c.hooks.AfterResponse, hooks.AfterResponse); err != nil {
+		return resp, err
+	}
 
 	if c.throwOnApiError {
 		if apiErr := responseApiError(resp); apiErr != nil {
@@ -361,8 +380,8 @@ func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams,
 		}
 	}
 
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return resp, &HTTPError{StatusCode: res.StatusCode, Header: resp.Header, Cause: decodeErr}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp, &HTTPError{StatusCode: resp.StatusCode, Header: resp.Header, Cause: decodeErr}
 	}
 	if decodeErr != nil {
 		return resp, fmt.Errorf("decode MediaWiki Action response: %w", decodeErr)

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 )
 
@@ -36,10 +35,20 @@ func (c *Client) CookieJar() http.CookieJar {
 // Go clients are not subject to browser CORS or browser cookie policy.
 func WithOrigin(origin string) Option { return func(c *Client) { c.origin = origin } }
 
-// ExportCookies serializes cookies applicable to this Action endpoint. Go's
-// CookieJar interface does not expose expiry, path or domain on returned entries.
+// ExportCookies serializes the managed jar as wiki-saikou/Fexios JSON.
+// A caller-provided standard jar exposes only endpoint cookies, so exports
+// from that jar cannot include hidden scopes or persistence metadata.
 func (c *Client) ExportCookies() ([]byte, error) {
-	return json.Marshal(c.CookieJar().Cookies(c.endpoint))
+	jar := c.CookieJar()
+	if managed, ok := jar.(*managedJar); ok {
+		return json.Marshal(managed.snapshot())
+	}
+	records := []CookieRecord{}
+	hostOnly := true
+	for _, cookie := range jar.Cookies(c.endpoint) {
+		records = append(records, CookieRecord{Name: cookie.Name, Value: cookie.Value, Domain: c.endpoint.Hostname(), Path: defaultCookiePath(c.endpoint.Path), Secure: c.endpoint.Scheme == "https", HostOnly: &hostOnly})
+	}
+	return json.Marshal(records)
 }
 
 type LoginOptions struct {
@@ -59,19 +68,11 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 	if (opt.Username == "") != (opt.Password == "") {
 		return nil, fmt.Errorf("both MediaWiki credentials must be supplied")
 	}
-	if len(opt.CookiesJSON) > 0 {
-		var cookies []*http.Cookie
-		if err := json.Unmarshal(opt.CookiesJSON, &cookies); err != nil {
-			return nil, fmt.Errorf("invalid serialized MediaWiki cookies")
-		}
-		opt.Cookies = append(append([]*http.Cookie(nil), opt.Cookies...), cookies...)
+	jar, hasCookies, err := stageCookies(c.endpoint, opt.CookiesJSON, opt.Cookies, opt.CookieHeader)
+	if err != nil {
+		return nil, err
 	}
-	for _, cookie := range opt.Cookies {
-		if cookie == nil || cookie.Valid() != nil {
-			return nil, fmt.Errorf("invalid MediaWiki cookie")
-		}
-	}
-	if len(opt.Cookies) == 0 && opt.CookieHeader == "" && opt.Username == "" {
+	if !hasCookies && opt.Username == "" {
 		return nil, fmt.Errorf("MediaWiki credentials or cookies are required")
 	}
 	auto := c.keepLogin
@@ -98,22 +99,8 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 		c.mu.Unlock()
 		return r, nil
 	}
-	if len(opt.Cookies) > 0 || opt.CookieHeader != "" {
-		cookies := append([]*http.Cookie(nil), opt.Cookies...)
-		if opt.CookieHeader != "" {
-			req := &http.Request{Header: http.Header{"Cookie": []string{opt.CookieHeader}}}
-			parsed := req.Cookies()
-			if len(parsed) == 0 {
-				return nil, fmt.Errorf("invalid MediaWiki cookie header")
-			}
-			cookies = append(cookies, parsed...)
-		}
-		c.clearSession()
-		jar := c.CookieJar()
-		jar.SetCookies(c.endpoint, cookies)
-		if c.onCookiesChange != nil {
-			c.onCookiesChange(jar)
-		}
+	if hasCookies {
+		c.replaceSession(jar)
 		if opt.SkipVerification {
 			return finish(&LoginResult{Result: "Success", LgName: opt.AssertUser})
 		}
@@ -144,14 +131,15 @@ func (c *Client) LoginWithOptions(ctx context.Context, opt LoginOptions) (*Login
 	return finish(r)
 }
 
-func (c *Client) clearSession() {
+func (c *Client) clearSession() { c.replaceSession(newManagedJar()) }
+
+func (c *Client) replaceSession(jar http.CookieJar) {
 	c.mu.Lock()
 	c.loggedInUser, c.loginUser, c.loginPass = "", "", ""
 	c.expectedUser = ""
 	c.assertLoggedIn = false
 	c.mu.Unlock()
 	c.InvalidateAllTokens()
-	jar, _ := cookiejar.New(nil)
 	c.jarMu.Lock()
 	c.activeJar = jar
 	c.jarMu.Unlock()
